@@ -59,6 +59,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <utility>
 
 namespace {
@@ -127,12 +128,7 @@ bool typeHexAt(const QPoint& point, const QString& hex) {
     return SendInput(UINT(n), events, sizeof(INPUT)) == UINT(n);
 }
 
-bool drawMouseStroke(const QPoint& center, float length, float angleDegrees) {
-    const double angle = angleDegrees * 3.14159265358979323846 / 180.0;
-    const double dx = std::cos(angle) * length * 0.5;
-    const double dy = std::sin(angle) * length * 0.5;
-    const QPoint start(qRound(center.x() - dx), qRound(center.y() - dy));
-    const QPoint end(qRound(center.x() + dx), qRound(center.y() + dy));
+bool drawMouseStroke(const QPoint& start, const QPoint& end) {
     const QPoint middle((start.x() + end.x()) / 2, (start.y() + end.y()) / 2);
     if (!sendMouseInput(start, MOUSEEVENTF_MOVE)) return false;
     INPUT events[4]{};
@@ -341,7 +337,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(thinker_, &Thinker::progress, this, &MainWindow::onThinkerProgress);
     connect(thinker_, &QThread::finished, this, &MainWindow::onThinkerFinished);
     rustTimer_ = new QTimer(this);
-    rustTimer_->setInterval(20);
+    rustTimer_->setInterval(16);
     connect(rustTimer_, &QTimer::timeout, this, &MainWindow::rustDrawingTick);
 
     auto* central = new QWidget(this);
@@ -377,16 +373,28 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     screenRegionLbl_ = new QLabel(QStringLiteral("Калибровка не выполнена"));
     screenRegionLbl_->setObjectName(QStringLiteral("hint"));
     screenRegionLbl_->setWordWrap(true);
+    rustFillBoard_ = new QCheckBox(QStringLiteral("Заполнять всю табличку (растянуть фото)"));
+    rustFillBoard_->setChecked(true);
+    rustFillBoard_->setToolTip(QStringLiteral(
+        "Включено: фото заполняет всю область, но соотношение сторон может измениться. "
+        "Выключите, чтобы сохранить пропорции и оставить поля при несовпадении форматов."));
+    rustPixelBrush_ = new QCheckBox(QStringLiteral("Пиксельный режим для квадратной кисти 1 px"));
+    rustPixelBrush_->setChecked(true);
+    rustPixelBrush_->setToolTip(QStringLiteral(
+        "Квантует изображение в цветовую мозаику и объединяет соседние пиксели одного цвета "
+        "в горизонтальные проходы. Для кисти Rust размером 1 px."));
     exportRustPlanBtn_ = new QPushButton(QStringLiteral("Экспорт плана Rust (JSON)"));
     exportRustPlanBtn_->setEnabled(false);
     rustRunBtn_ = new QPushButton(QStringLiteral("Рисовать в Rust"));
-    rustRunBtn_->setToolTip(QStringLiteral("Скорость Rust: значение ползунка / 100, максимум 40 мазков/с. F10 — стоп."));
+    rustRunBtn_->setToolTip(QStringLiteral("Скорость Rust: до 60 сегментов/с. F10 — аварийный стоп."));
     rustRunBtn_->setEnabled(false);
     connect(selectAreaBtn, &QPushButton::clicked, this, &MainWindow::calibrateRust);
     connect(exportRustPlanBtn_, &QPushButton::clicked, this, &MainWindow::exportRustPlan);
     connect(rustRunBtn_, &QPushButton::clicked, this, &MainWindow::startRustDrawing);
     rustLayout->addWidget(selectAreaBtn);
     rustLayout->addWidget(screenRegionLbl_);
+    rustLayout->addWidget(rustFillBoard_);
+    rustLayout->addWidget(rustPixelBrush_);
     rustLayout->addWidget(rustRunBtn_);
     rustLayout->addWidget(exportRustPlanBtn_);
     pv->addWidget(rustArea);
@@ -773,6 +781,84 @@ void MainWindow::calibrateRust() {
     }, this);
 }
 
+QVector<Stroke> MainWindow::buildRustRasterStrokes() const {
+    QVector<Stroke> strokes;
+    if (!canvas_ || !canvas_->hasPlan() || screenRegionW_ <= 0 || screenRegionH_ <= 0)
+        return strokes;
+
+    const PaintPlan& plan = canvas_->plan();
+    if (plan.base.isNull() || plan.palette.isEmpty()) return strokes;
+
+    const bool fillBoard = rustFillBoard_ && rustFillBoard_->isChecked();
+    const double fitScale = std::min(double(screenRegionW_) / plan.base.width(),
+                                     double(screenRegionH_) / plan.base.height());
+    const double scaleX = fillBoard ? double(screenRegionW_) / plan.base.width() : fitScale;
+    const double scaleY = fillBoard ? double(screenRegionH_) / plan.base.height() : fitScale;
+    const double offsetX = (screenRegionW_ - plan.base.width() * scaleX) * 0.5;
+    const double offsetY = (screenRegionH_ - plan.base.height() * scaleY) * 0.5;
+    const double contentW = plan.base.width() * scaleX;
+    const double contentH = plan.base.height() * scaleY;
+
+    // Keep the raster near one screen pixel per square-brush dab, with a hard
+    // cell budget so large 4K signs do not consume unbounded time or memory.
+    constexpr double kMaxRasterCells = 400000.0;
+    const double budgetScale = std::min(1.0, std::sqrt(kMaxRasterCells / (contentW * contentH)));
+    const int gridW = std::max(1, qRound(contentW * budgetScale));
+    const int gridH = std::max(1, qRound(contentH * budgetScale));
+    const double stepX = contentW / gridW;
+    const double stepY = contentH / gridH;
+    const QImage raster = plan.base.scaled(gridW, gridH, Qt::IgnoreAspectRatio,
+                                           Qt::SmoothTransformation)
+                              .convertToFormat(QImage::Format_RGB32);
+
+    auto nearestPaletteIndex = [&plan](QRgb pixel) {
+        int best = 0;
+        qint64 bestDistance = std::numeric_limits<qint64>::max();
+        for (int i = 0; i < plan.palette.size(); ++i) {
+            const QColor& candidate = plan.palette[i];
+            const qint64 dr = qRed(pixel) - candidate.red();
+            const qint64 dg = qGreen(pixel) - candidate.green();
+            const qint64 db = qBlue(pixel) - candidate.blue();
+            const qint64 distance = dr * dr + dg * dg + db * db;
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = i;
+            }
+        }
+        return best;
+    };
+
+    strokes.reserve(gridH * 8);
+    for (int y = 0; y < gridH; ++y) {
+        const QRgb* line = reinterpret_cast<const QRgb*>(raster.constScanLine(y));
+        int runColor = -1;
+        int runStart = 0;
+        for (int x = 0; x <= gridW; ++x) {
+            const int colorIndex = x < gridW ? nearestPaletteIndex(line[x]) : -1;
+            if (colorIndex == runColor) continue;
+            if (runColor >= 0) {
+                const double screenX1 = offsetX + runStart * stepX;
+                const double screenX2 = offsetX + x * stepX;
+                const double screenY = offsetY + (y + 0.5) * stepY;
+                Stroke stroke;
+                stroke.x = float(((screenX1 + screenX2) * 0.5 - offsetX) / scaleX);
+                stroke.y = float((screenY - offsetY) / scaleY);
+                stroke.w = float((screenX2 - screenX1) / scaleX);
+                stroke.h = float(stepY / scaleY);
+                stroke.angle = 0.0f;
+                stroke.color = plan.palette[runColor];
+                stroke.pass = 1;
+                stroke.shape = 0;
+                stroke.paletteIndex = qint8(runColor);
+                strokes.append(stroke);
+            }
+            runColor = colorIndex;
+            runStart = x;
+        }
+    }
+    return strokes;
+}
+
 void MainWindow::startRustDrawing() {
     if (!canvas_ || !canvas_->hasPlan() || !rustCalibrated_ || thinking_ ||
         (thinker_ && thinker_->isRunning()) || canvas_->isPainting() || canvas_->isPaused()) return;
@@ -783,6 +869,7 @@ void MainWindow::startRustDrawing() {
     const auto answer = QMessageBox::warning(
         this, QStringLiteral("Автоматический ввод в Rust"),
         QStringLiteral("Painter будет управлять мышью и HEX-полем в Rust. "
+                       "Для пиксельного режима заранее выбери квадратную кисть 1 px и интервал 0.01. "
                        "Убедись, что калибровка точная. Через 5 секунд переключись в игру. "
                        "Удерживай F10 для аварийной остановки. Автоматизация может "
                        "противоречить правилам игры/античита. Продолжить?"),
@@ -791,20 +878,32 @@ void MainWindow::startRustDrawing() {
 
     rustOwnerWindow_ = reinterpret_cast<quintptr>(winId());
     rustStrokeOrder_.clear();
-    rustStrokeOrder_.reserve(canvas_->total());
+    rustRasterStrokes_.clear();
     const PaintPlan& plan = canvas_->plan();
-    // Сгруппировать по цвету внутри каждого прохода: HEX-поле игры меняется
-    // только до 2 × число цветов раз, а не перед каждым соседним мазком.
+    if (rustPixelBrush_ && rustPixelBrush_->isChecked()) {
+        phaseLbl_->setText(QStringLiteral("Готовлю пиксельные проходы для кисти 1 px…"));
+        rustRasterStrokes_ = buildRustRasterStrokes();
+    }
+    const QVector<Stroke>& rustStrokes =
+        (rustPixelBrush_ && rustPixelBrush_->isChecked()) ? rustRasterStrokes_ : plan.strokes;
+    if (rustStrokes.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("Painter"),
+                             QStringLiteral("Не удалось подготовить мазки для Rust."));
+        return;
+    }
+    rustStrokeOrder_.reserve(rustStrokes.size());
+    // Группируем по цвету: HEX меняется не перед каждым сегментом, а только
+    // при переходе к очередному цвету палитры.
     for (int pass = 0; pass <= 1; ++pass) {
         for (int paletteIndex = 0; paletteIndex < plan.palette.size(); ++paletteIndex) {
-            for (int i = 0; i < plan.strokes.size(); ++i) {
-                const Stroke& stroke = plan.strokes[i];
+            for (int i = 0; i < rustStrokes.size(); ++i) {
+                const Stroke& stroke = rustStrokes[i];
                 if (stroke.pass == pass && stroke.paletteIndex == paletteIndex)
                     rustStrokeOrder_.append(i);
             }
         }
-        for (int i = 0; i < plan.strokes.size(); ++i) {
-            const Stroke& stroke = plan.strokes[i];
+        for (int i = 0; i < rustStrokes.size(); ++i) {
+            const Stroke& stroke = rustStrokes[i];
             if (stroke.pass == pass && stroke.paletteIndex < 0) rustStrokeOrder_.append(i);
         }
     }
@@ -816,10 +915,12 @@ void MainWindow::startRustDrawing() {
     rustClock_.start();
     rustTimer_->start();
     rustRunBtn_->setEnabled(false);
+    rustFillBoard_->setEnabled(false);
+    rustPixelBrush_->setEnabled(false);
     startBtn_->setEnabled(false);
     pauseBtn_->setEnabled(false);
     stopBtn_->setEnabled(true);
-    progress_->setRange(0, canvas_->total());
+    progress_->setRange(0, rustStrokes.size());
     progress_->setFormat(QStringLiteral("%v / %m Rust мазков"));
     progress_->setValue(0);
     phaseLbl_->setText(QStringLiteral("Переключись в Rust за 5 секунд · F10 — стоп"));
@@ -864,11 +965,13 @@ void MainWindow::rustDrawingTick() {
     }
 
     const PaintPlan& plan = canvas_->plan();
+    const QVector<Stroke>& rustStrokes =
+        (rustPixelBrush_ && rustPixelBrush_->isChecked()) ? rustRasterStrokes_ : plan.strokes;
     if (rustStrokeIndex_ >= rustStrokeOrder_.size()) {
         stopRustDrawing(true);
         return;
     }
-    const Stroke& stroke = plan.strokes[rustStrokeOrder_[rustStrokeIndex_]];
+    const Stroke& stroke = rustStrokes[rustStrokeOrder_[rustStrokeIndex_]];
     const int paletteIndex = int(stroke.paletteIndex);
     if (paletteIndex >= 0 && paletteIndex < plan.palette.size() &&
         paletteIndex != rustCurrentPalette_) {
@@ -884,15 +987,29 @@ void MainWindow::rustDrawingTick() {
         return;
     }
 
-    const double scale = std::min(double(screenRegionW_) / plan.base.width(),
-                                  double(screenRegionH_) / plan.base.height());
-    const double drawW = plan.base.width() * scale;
-    const double drawH = plan.base.height() * scale;
+    const bool fillBoard = rustFillBoard_ && rustFillBoard_->isChecked();
+    const double fitScale = std::min(double(screenRegionW_) / plan.base.width(),
+                                     double(screenRegionH_) / plan.base.height());
+    const double scaleX = fillBoard ? double(screenRegionW_) / plan.base.width() : fitScale;
+    const double scaleY = fillBoard ? double(screenRegionH_) / plan.base.height() : fitScale;
+    const double drawW = plan.base.width() * scaleX;
+    const double drawH = plan.base.height() * scaleY;
     const double offsetX = (screenRegionW_ - drawW) / 2.0;
     const double offsetY = (screenRegionH_ - drawH) / 2.0;
-    const QPoint center(qRound(screenRegionX_ + offsetX + stroke.x * scale),
-                        qRound(screenRegionY_ + offsetY + stroke.y * scale));
-    if (!drawMouseStroke(center, float(stroke.w * scale), stroke.angle)) {
+    const double angleRad = stroke.angle * 3.14159265358979323846 / 180.0;
+    const double dx = std::cos(angleRad) * stroke.w * scaleX * 0.5;
+    const double dy = std::sin(angleRad) * stroke.w * scaleY * 0.5;
+    const QPoint center(qRound(screenRegionX_ + offsetX + stroke.x * scaleX),
+                        qRound(screenRegionY_ + offsetY + stroke.y * scaleY));
+    const QPoint start(qBound(screenRegionX_, qRound(center.x() - dx),
+                              screenRegionX_ + screenRegionW_ - 1),
+                       qBound(screenRegionY_, qRound(center.y() - dy),
+                              screenRegionY_ + screenRegionH_ - 1));
+    const QPoint end(qBound(screenRegionX_, qRound(center.x() + dx),
+                            screenRegionX_ + screenRegionW_ - 1),
+                     qBound(screenRegionY_, qRound(center.y() + dy),
+                            screenRegionY_ + screenRegionH_ - 1));
+    if (!drawMouseStroke(start, end)) {
         stopRustDrawing(false);
         statusBar()->showMessage(QStringLiteral("Не удалось отправить мазок в Rust"), 6000);
         return;
@@ -900,7 +1017,7 @@ void MainWindow::rustDrawingTick() {
 
     ++rustStrokeIndex_;
     progress_->setValue(rustStrokeIndex_);
-    const int strokesPerSecond = std::clamp(speedSlider_->value() / 100, 1, 40);
+    const int strokesPerSecond = std::clamp(speedSlider_->value() / 67, 1, 60);
     rustWaitMs_ = std::max(1, 1000 / strokesPerSecond);
     rustClock_.restart();
 #else
@@ -916,6 +1033,9 @@ void MainWindow::stopRustDrawing(bool completed) {
     rustTimer_->stop();
     rustDrawingActive_ = false;
     rustWaitingForFocus_ = false;
+    rustFillBoard_->setEnabled(true);
+    rustPixelBrush_->setEnabled(true);
+    rustRasterStrokes_.clear();
     rustWaitMs_ = 0;
     setUiState(false, false);
     if (completed) {
@@ -930,6 +1050,13 @@ void MainWindow::exportRustPlan() {
     if (!canvas_ || !canvas_->hasPlan() || screenRegionW_ <= 0 || screenRegionH_ <= 0) return;
     const PaintPlan& plan = canvas_->plan();
     if (plan.base.isNull()) return;
+    QVector<Stroke> rasterStrokes;
+    const QVector<Stroke>* exportStrokes = &plan.strokes;
+    if (rustPixelBrush_ && rustPixelBrush_->isChecked()) {
+        rasterStrokes = buildRustRasterStrokes();
+        if (rasterStrokes.isEmpty()) return;
+        exportStrokes = &rasterStrokes;
+    }
 
     const QString path = QFileDialog::getSaveFileName(
         this, QStringLiteral("Экспорт координат для Rust"),
@@ -945,7 +1072,7 @@ void MainWindow::exportRustPlan() {
     }
 
     QJsonObject root;
-    root[QStringLiteral("format")] = QStringLiteral("Painter Rust stroke map v1");
+    root[QStringLiteral("format")] = QStringLiteral("Painter Rust stroke map v2");
     root[QStringLiteral("coordinateSystem")] = QStringLiteral("Qt logical desktop pixels");
     QJsonObject target;
     target[QStringLiteral("x1")] = screenRegionX_;
@@ -962,13 +1089,18 @@ void MainWindow::exportRustPlan() {
     root[QStringLiteral("hexInput")] = hexInput;
     root[QStringLiteral("imageWidth")] = plan.base.width();
     root[QStringLiteral("imageHeight")] = plan.base.height();
-    root[QStringLiteral("strokeCount")] = plan.strokes.size();
-    const double scale = std::min(double(screenRegionW_) / plan.base.width(),
-                                  double(screenRegionH_) / plan.base.height());
-    const double drawW = plan.base.width() * scale;
-    const double drawH = plan.base.height() * scale;
+    root[QStringLiteral("strokeCount")] = exportStrokes->size();
+    const bool fillBoard = rustFillBoard_ && rustFillBoard_->isChecked();
+    const double fitScale = std::min(double(screenRegionW_) / plan.base.width(),
+                                     double(screenRegionH_) / plan.base.height());
+    const double scaleX = fillBoard ? double(screenRegionW_) / plan.base.width() : fitScale;
+    const double scaleY = fillBoard ? double(screenRegionH_) / plan.base.height() : fitScale;
+    const double drawW = plan.base.width() * scaleX;
+    const double drawH = plan.base.height() * scaleY;
     const double offsetX = (screenRegionW_ - drawW) / 2.0;
     const double offsetY = (screenRegionH_ - drawH) / 2.0;
+    root[QStringLiteral("mapping")] = fillBoard ? QStringLiteral("stretch-to-fill")
+                                                  : QStringLiteral("fit-inside");
     QJsonObject mappedContent;
     mappedContent[QStringLiteral("x")] = screenRegionX_ + offsetX;
     mappedContent[QStringLiteral("y")] = screenRegionY_ + offsetY;
@@ -986,16 +1118,25 @@ void MainWindow::exportRustPlan() {
         return;
     }
 
-    for (int i = 0; i < plan.strokes.size(); ++i) {
-        const Stroke& stroke = plan.strokes[i];
+    for (int i = 0; i < exportStrokes->size(); ++i) {
+        const Stroke& stroke = (*exportStrokes)[i];
         QJsonObject item;
-        item[QStringLiteral("x")] = screenRegionX_ + offsetX + stroke.x * scale;
-        item[QStringLiteral("y")] = screenRegionY_ + offsetY + stroke.y * scale;
-        item[QStringLiteral("width")] = stroke.w * scale;
-        item[QStringLiteral("height")] = stroke.h * scale;
-        item[QStringLiteral("angleDegrees")] = stroke.angle;
-        item[QStringLiteral("hex")] = colorToHex(stroke.color);
-        item[QStringLiteral("paletteIndex")] = int(stroke.paletteIndex);
+        const double angleRad = stroke.angle * 3.14159265358979323846 / 180.0;
+        const double axisX = std::cos(angleRad) * scaleX;
+        const double axisY = std::sin(angleRad) * scaleY;
+        const double normalX = -std::sin(angleRad) * scaleX;
+        const double normalY = std::cos(angleRad) * scaleY;
+        item[QStringLiteral("x")] = screenRegionX_ + offsetX + stroke.x * scaleX;
+        item[QStringLiteral("y")] = screenRegionY_ + offsetY + stroke.y * scaleY;
+        item[QStringLiteral("width")] = stroke.w * std::hypot(axisX, axisY);
+        item[QStringLiteral("height")] = stroke.h * std::hypot(normalX, normalY);
+        item[QStringLiteral("angleDegrees")] = std::atan2(axisY, axisX) * 180.0 /
+                                                3.14159265358979323846;
+        const int paletteIndex = int(stroke.paletteIndex);
+        item[QStringLiteral("hex")] = paletteIndex >= 0 && paletteIndex < plan.palette.size()
+                                           ? colorToHex(plan.palette[paletteIndex])
+                                           : colorToHex(stroke.color);
+        item[QStringLiteral("paletteIndex")] = paletteIndex;
         item[QStringLiteral("shape")] = int(stroke.shape);
         item[QStringLiteral("layer")] = int(stroke.pass);
         const QByteArray encoded = QJsonDocument(item).toJson(QJsonDocument::Compact);
@@ -1011,8 +1152,8 @@ void MainWindow::exportRustPlan() {
                              QStringLiteral("Не удалось завершить запись файла."));
         return;
     }
-    statusBar()->showMessage(QStringLiteral("План (%1 мазков) сохранён: %2")
-                                 .arg(plan.strokes.size()).arg(path), 6000);
+    statusBar()->showMessage(QStringLiteral("План (%1 сегментов) сохранён: %2")
+                                 .arg(exportStrokes->size()).arg(path), 6000);
 }
 
 void MainWindow::editPaletteHex(int index, QLineEdit* edit) {
@@ -1069,12 +1210,18 @@ bool MainWindow::seedDefaultPresets() {
     rust.width = 1920; rust.height = 1080; rust.paletteSize = 14;
     rust.quality = 0; rust.coverage = 80; rust.strokeSize = 120;
     rust.speed = 4000; rust.seed = 2025;
+    Settings rustFast;
+    // Lower resolution, fewer colors and lower coverage reduce game input count.
+    rustFast.width = 1280; rustFast.height = 720; rustFast.paletteSize = 12;
+    rustFast.quality = 0; rustFast.coverage = 70; rustFast.strokeSize = 100;
+    rustFast.speed = 4000; rustFast.seed = 2025;
 
     const QVector<QPair<QString, Settings>> defs = {
         {QStringLiteral("Классика 16:9"), a},
         {QStringLiteral("Квадрат 1:1"), b},
         {QStringLiteral("Вертикаль 9:16"), c},
         {QStringLiteral("Rust — игровой кадр"), rust},
+        {QStringLiteral("Rust — быстрее"), rustFast},
     };
     bool created = false;
     for (const auto& pr : defs) {

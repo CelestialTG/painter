@@ -43,6 +43,7 @@ private:
     void calibrateRust();
     void startRustDrawing();
     void rustDrawingTick();
+    QVector<Stroke> buildRustRasterStrokes() const;
     void stopRustDrawing(bool completed = false);
     void exportRustPlan();
     void editPaletteHex(int index, QLineEdit* edit);
@@ -75,6 +76,9 @@ private:
     // виджеты панели
     QLabel* preview_ = nullptr;
     QLabel* screenRegionLbl_ = nullptr;
+    QCheckBox* rustFillBoard_ = nullptr;
+    QCheckBox* rustPixelBrush_ = nullptr;
+    QVector<Stroke> rustRasterStrokes_;
     int screenRegionX_ = 0;
     int screenRegionY_ = 0;
     int screenRegionW_ = 0;
