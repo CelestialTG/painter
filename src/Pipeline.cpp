@@ -1,6 +1,8 @@
 #include "Pipeline.h"
 
 #include <QPainter>
+#include <QPointF>
+#include <QRectF>
 #include <QtMath>
 
 #include <algorithm>
@@ -13,66 +15,130 @@ namespace {
 
 constexpr float kRadToDeg = 57.29577951308232f;
 
-struct F3 {
+struct RGB {
     float r, g, b;
 };
 
-inline F3 pxOf(QRgb p) {
-    return F3{float(qRed(p)), float(qGreen(p)), float(qBlue(p))};
+// OKLab: приблизительно перцептуально-равномерное пространство цвета.
+// Евклидово расстояние здесь намного лучше соответствует заметности разницы,
+// чем расстояние между RGB-каналами.
+struct Lab {
+    float L, a, b;
+};
+
+inline RGB rgbOf(QRgb p) {
+    return RGB{float(qRed(p)), float(qGreen(p)), float(qBlue(p))};
 }
 
-inline float dist2(const F3& a, const F3& b) {
-    const float dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b;
-    return dr * dr + dg * dg + db * db;
+inline float linearize(float c) {
+    c /= 255.0f;
+    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
 }
 
-inline float lumOf(const F3& c) {
-    return 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
+inline Lab toOKLab(const RGB& rgb) {
+    const float r = linearize(rgb.r), g = linearize(rgb.g), b = linearize(rgb.b);
+    const float l = std::cbrt(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b);
+    const float m = std::cbrt(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b);
+    const float s = std::cbrt(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b);
+    return Lab{0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s,
+               1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s,
+               0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s};
+}
+
+inline float delinearize(float c) {
+    c = std::clamp(c, 0.0f, 1.0f);
+    return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+}
+
+inline QColor fromOKLab(const Lab& lab) {
+    const auto toLinearRgb = [&lab](float chromaScale) {
+        const float a = lab.a * chromaScale, b = lab.b * chromaScale;
+        const float l = lab.L + 0.3963377774f * a + 0.2158037573f * b;
+        const float m = lab.L - 0.1055613458f * a - 0.0638541728f * b;
+        const float s = lab.L - 0.0894841775f * a - 1.2914855480f * b;
+        const float l3 = l * l * l, m3 = m * m * m, s3 = s * s * s;
+        return RGB{4.0767416621f * l3 - 3.3077115913f * m3 + 0.2309699292f * s3,
+                   -1.2684380046f * l3 + 2.6097574011f * m3 - 0.3413193965f * s3,
+                   -0.0041960863f * l3 - 0.7034186147f * m3 + 1.7076147010f * s3};
+    };
+    auto inGamut = [](const RGB& c) {
+        return c.r >= 0 && c.r <= 1 && c.g >= 0 && c.g <= 1 && c.b >= 0 && c.b <= 1;
+    };
+    RGB linear = toLinearRgb(1.0f);
+    if (!inGamut(linear)) {
+        // Уменьшаем только chroma, сохраняя светлоту и оттенок центроида.
+        float low = 0.0f, high = 1.0f;
+        for (int i = 0; i < 16; ++i) {
+            const float mid = (low + high) * 0.5f;
+            if (inGamut(toLinearRgb(mid))) low = mid;
+            else high = mid;
+        }
+        linear = toLinearRgb(low);
+    }
+    return QColor(int(std::lround(delinearize(linear.r) * 255.0f)),
+                  int(std::lround(delinearize(linear.g) * 255.0f)),
+                  int(std::lround(delinearize(linear.b) * 255.0f)));
+}
+
+inline float dist2(const Lab& a, const Lab& b) {
+    const float dL = a.L - b.L, da = a.a - b.a, db = a.b - b.b;
+    return dL * dL + da * da + db * db;
+}
+
+inline int rgbLutIndex(const RGB& rgb) {
+    const int r = std::clamp(int(std::lround(rgb.r)), 0, 255) >> 3;
+    const int g = std::clamp(int(std::lround(rgb.g)), 0, 255) >> 3;
+    const int b = std::clamp(int(std::lround(rgb.b)), 0, 255) >> 3;
+    return (r * 32 + g) * 32 + b;
 }
 
 QColor averageColorDarkened(const QImage& img) {
     if (img.isNull()) return QColor(18, 18, 26);
-    const QImage s = img.convertToFormat(QImage::Format_RGB32);
-    double r = 0, g = 0, b = 0;
-    long n = 0;
-    const int step = std::max(1, std::min(s.width(), s.height()) / 60);
-    for (int y = 0; y < s.height(); y += step) {
-        const QRgb* line = reinterpret_cast<const QRgb*>(s.constScanLine(y));
-        for (int x = 0; x < s.width(); x += step) {
-            r += qRed(line[x]);
-            g += qGreen(line[x]);
-            b += qBlue(line[x]);
-            ++n;
+    double r = 0, g = 0, b = 0, weight = 0;
+    const int stepX = std::max(1, int(std::ceil(img.width() / 100.0)));
+    const int stepY = std::max(1, int(std::ceil(img.height() / 100.0)));
+    for (int y = 0; y < img.height(); y += stepY) {
+        for (int x = 0; x < img.width(); x += stepX) {
+            const QRgb px = img.pixel(x, y);
+            const double a = qAlpha(px) / 255.0;
+            r += qRed(px) * a;
+            g += qGreen(px) * a;
+            b += qBlue(px) * a;
+            weight += a;
         }
     }
-    if (n == 0) return QColor(18, 18, 26);
-    return QColor(int(r / n * 0.45), int(g / n * 0.45), int(b / n * 0.45));
+    if (weight <= 0.0) return QColor(18, 18, 26);
+    return QColor(int(r / weight * 0.45), int(g / weight * 0.45), int(b / weight * 0.45));
 }
 
-QVector<F3> collectSamples(const QImage& base, int stride) {
-    QVector<F3> pts;
+QVector<Lab> collectSamples(const QImage& base, int stride, const Thinker& thinker) {
+    QVector<Lab> pts;
     pts.reserve((base.width() / stride + 1) * (base.height() / stride + 1));
     for (int y = 0; y < base.height(); y += stride) {
+        if (thinker.isInterruptionRequested()) return {};
         const QRgb* line = reinterpret_cast<const QRgb*>(base.constScanLine(y));
         for (int x = 0; x < base.width(); x += stride) {
-            pts.append(pxOf(line[x]));
+            pts.append(toOKLab(rgbOf(line[x])));
         }
     }
     return pts;
 }
 
 // Инициализация k-means++
-QVector<F3> initCentroids(const QVector<F3>& pts, int k, std::mt19937& rng) {
-    QVector<F3> cent;
+QVector<Lab> initCentroids(const QVector<Lab>& pts, int k, std::mt19937& rng,
+                           const Thinker& thinker) {
+    QVector<Lab> cent;
     cent.reserve(k);
     std::uniform_int_distribution<int> uni(0, pts.size() - 1);
     cent.append(pts[uni(rng)]);
 
     QVector<double> best(pts.size(), 1e18);
     for (int c = 1; c < k; ++c) {
-        const F3& last = cent.last();
+        if (thinker.isInterruptionRequested()) return {};
+        const Lab& last = cent.last();
         double sum = 0.0;
         for (int i = 0; i < pts.size(); ++i) {
+            if ((i & 4095) == 0 && thinker.isInterruptionRequested()) return {};
             const double d = dist2(pts[i], last);
             if (d < best[i]) best[i] = d;
             sum += best[i];
@@ -97,7 +163,7 @@ QVector<F3> initCentroids(const QVector<F3>& pts, int k, std::mt19937& rng) {
     return cent;
 }
 
-int nearestOf(const QVector<F3>& cent, const F3& p) {
+int nearestOf(const QVector<Lab>& cent, const Lab& p) {
     int best = 0;
     float bd = dist2(cent[0], p);
     for (int i = 1; i < cent.size(); ++i) {
@@ -121,23 +187,39 @@ QString colorToHex(const QColor& c) {
 }
 
 QImage fitImage(const QImage& src, int W, int H, int mode, const QColor& bg) {
+    if (W <= 0 || H <= 0) return {};
     QImage out(W, H, QImage::Format_RGB32);
     out.fill(bg.isValid() ? bg : QColor(18, 18, 26));
     if (src.isNull()) return out;
 
-    const QImage s = src.convertToFormat(QImage::Format_RGB32);
-    if (mode == 2) { // растянуть
-        return s.scaled(W, H, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    const double sw = src.width(), sh = src.height();
+    QRectF sourceRect(0, 0, sw, sh);
+    QRectF targetRect;
+    if (mode == 0) { // обрезать = заполнить, не создавая огромную промежуточную картинку
+        const double sourceAspect = sw / sh;
+        const double targetAspect = double(W) / H;
+        if (sourceAspect > targetAspect) {
+            const double cropW = sh * targetAspect;
+            sourceRect.setX((sw - cropW) / 2.0);
+            sourceRect.setWidth(cropW);
+        } else {
+            const double cropH = sw / targetAspect;
+            sourceRect.setY((sh - cropH) / 2.0);
+            sourceRect.setHeight(cropH);
+        }
+        targetRect = QRectF(0, 0, W, H);
+    } else if (mode == 2) { // растянуть
+        targetRect = QRectF(0, 0, W, H);
+    } else { // вписать с сохранением пропорций
+        const double scale = std::min(double(W) / sw, double(H) / sh);
+        const double dw = sw * scale;
+        const double dh = sh * scale;
+        targetRect = QRectF((W - dw) / 2.0, (H - dh) / 2.0, dw, dh);
     }
-    const double sw = s.width(), sh = s.height();
-    const double sc = (mode == 0) // обрезать = заполнить
-                          ? std::max(double(W) / sw, double(H) / sh)
-                          : std::min(double(W) / sw, double(H) / sh); // вписать
-    const int nw = std::max(1, int(std::lround(sw * sc)));
-    const int nh = std::max(1, int(std::lround(sh * sc)));
-    const QImage r = s.scaled(nw, nh, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+
     QPainter p(&out);
-    p.drawImage((W - nw) / 2, (H - nh) / 2, r);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    p.drawImage(targetRect, src, sourceRect);
     p.end();
     return out;
 }
@@ -151,8 +233,31 @@ void drawStroke(QPainter& p, const Stroke& s) {
     const QRectF rect(-s.w / 2.0f, -s.h / 2.0f, s.w, s.h);
     if (s.pass == 0) {
         p.drawRect(rect);
-    } else {
+    } else if (s.shape == 0) {
         p.drawEllipse(rect);
+    } else if (s.shape == 1) {
+        // Заострённые концы и широкая середина выглядят как короткий мазок кистью.
+        const QPointF points[] = {
+            QPointF(-s.w * 0.50f, 0),
+            QPointF(-s.w * 0.28f, -s.h * 0.44f),
+            QPointF(s.w * 0.25f, -s.h * 0.50f),
+            QPointF(s.w * 0.50f, 0),
+            QPointF(s.w * 0.20f, s.h * 0.46f),
+            QPointF(-s.w * 0.32f, s.h * 0.38f),
+        };
+        p.drawConvexPolygon(points, int(sizeof(points) / sizeof(points[0])));
+    } else {
+        // Плоский рубленый мазок — полезен для угловатых игровых силуэтов.
+        const QPointF points[] = {
+            QPointF(-s.w * 0.50f, -s.h * 0.18f),
+            QPointF(-s.w * 0.36f, -s.h * 0.50f),
+            QPointF(s.w * 0.36f, -s.h * 0.42f),
+            QPointF(s.w * 0.50f, -s.h * 0.12f),
+            QPointF(s.w * 0.44f, s.h * 0.28f),
+            QPointF(s.w * 0.18f, s.h * 0.50f),
+            QPointF(-s.w * 0.42f, s.h * 0.38f),
+        };
+        p.drawConvexPolygon(points, int(sizeof(points) / sizeof(points[0])));
     }
     p.restore();
 }
@@ -161,7 +266,8 @@ Thinker::Thinker(QObject* parent) : QThread(parent) {}
 
 Thinker::~Thinker() {
     requestInterruption();
-    wait(5000);
+    // QThread must not be destroyed while run() is still executing.
+    wait();
 }
 
 void Thinker::configure(const QImage& src, const Settings& s) {
@@ -174,7 +280,14 @@ void Thinker::run() {
     plan_ = PaintPlan{};
     if (src_.isNull()) return;
 
-    const Settings s = s_;
+    Settings s = s_;
+    s.width = clamp(s.width, 1, 4096);
+    s.height = clamp(s.height, 1, 4096);
+    s.paletteSize = clamp(s.paletteSize, 2, 24);
+    s.quality = clamp(s.quality, 0, 2);
+    s.coverage = clamp(s.coverage, 30, 200);
+    s.strokeSize = clamp(s.strokeSize, 40, 200);
+    s.cropMode = clamp(s.cropMode, 0, 2);
     const int W = s.width, H = s.height;
     std::mt19937 rng(s.seed);
 
@@ -199,93 +312,141 @@ void Thinker::run() {
     }
 
     // --- Сэмплы и k-means ---
-    int stride = 2, maxIter = 100, restarts = 6, maxSamples = 400000;
+    int stride = 2, maxIter = 28, restarts = 3, maxSamples = 100000;
     if (s.quality == 0) {
-        stride = 4; maxIter = 50; restarts = 3; maxSamples = 80000;
+        stride = 4; maxIter = 16; restarts = 2; maxSamples = 40000;
     } else if (s.quality == 2) {
-        stride = 1; maxIter = 60; restarts = 4; maxSamples = 1200000;
+        stride = 1; maxIter = 36; restarts = 3; maxSamples = 180000;
     }
-    // ограничение числа сэмплов, чтобы на больших холстах не считать бесконечно
+    // K-means имеет стоимость O(samples × цветов × итераций × запусков).
+    // Ограничение выборки удерживает задержки в разумных пределах даже для 4K.
     const int minStride = int(std::ceil(std::sqrt(double(W) * H / maxSamples)));
     stride = std::max(stride, minStride);
 
-    const QVector<F3> pts = collectSamples(plan_.base, stride);
-    if (pts.isEmpty()) return;
+    const QVector<Lab> pts = collectSamples(plan_.base, stride, *this);
+    if (pts.isEmpty() || isInterruptionRequested()) return;
     emit progress(12, QStringLiteral("Сэмплов: %1").arg(pts.size()));
 
     double bestCost = 1e30;
-    QVector<F3> bestCent;
+    QVector<Lab> bestCent;
     {
-        QVector<int> assign(pts.size(), 0);
         const int k = std::max(2, std::min(s.paletteSize, int(pts.size())));
+        QVector<int> assign(pts.size(), -1);
         for (int r = 0; r < restarts; ++r) {
-            QVector<F3> cent = initCentroids(pts, k, rng);
+            QVector<Lab> cent = initCentroids(pts, k, rng, *this);
+            if (cent.size() != k || isInterruptionRequested()) return;
+            std::fill(assign.begin(), assign.end(), -1);
             for (int it = 0; it < maxIter; ++it) {
                 if (isInterruptionRequested()) return;
-                // назначение
-                double cost = 0.0;
+                bool changed = false;
                 for (int i = 0; i < pts.size(); ++i) {
+                    if ((i & 4095) == 0 && isInterruptionRequested()) return;
                     const int c = nearestOf(cent, pts[i]);
+                    changed |= assign[i] != c;
                     assign[i] = c;
-                    cost += dist2(pts[i], cent[c]);
                 }
-                // пересчёт центроидов
-                QVector<double> sr(size_t(k), 0), sg(size_t(k), 0), sb(size_t(k), 0);
+
+                QVector<double> sL(size_t(k), 0), sa(size_t(k), 0), sb(size_t(k), 0);
                 QVector<int> cnt(k, 0);
                 for (int i = 0; i < pts.size(); ++i) {
+                    if ((i & 4095) == 0 && isInterruptionRequested()) return;
                     const int c = assign[i];
-                    sr[c] += pts[i].r;
-                    sg[c] += pts[i].g;
+                    sL[c] += pts[i].L;
+                    sa[c] += pts[i].a;
                     sb[c] += pts[i].b;
-                    cnt[c] += 1;
+                    ++cnt[c];
                 }
                 for (int c = 0; c < k; ++c) {
                     if (cnt[c] > 0) {
-                        cent[c] = F3{float(sr[c] / cnt[c]), float(sg[c] / cnt[c]), float(sb[c] / cnt[c])};
+                        cent[c] = Lab{float(sL[c] / cnt[c]), float(sa[c] / cnt[c]), float(sb[c] / cnt[c])};
                     }
+                }
+
+                // Сравниваем именно обновлённые центроиды, а не предыдущие —
+                // иначе сохранённая стоимость не соответствует лучшей палитре.
+                double cost = 0.0;
+                for (int i = 0; i < pts.size(); ++i) {
+                    if ((i & 4095) == 0 && isInterruptionRequested()) return;
+                    cost += dist2(pts[i], cent[assign[i]]);
                 }
                 if (cost < bestCost) {
                     bestCost = cost;
                     bestCent = cent;
                 }
-                if ((it % 5) == 4 || it == maxIter - 1) {
+                if ((it % 4) == 3 || it == maxIter - 1 || !changed) {
                     const double done = double(r * maxIter + it + 1) / double(restarts * maxIter);
                     emit progress(12 + int(46 * done), QStringLiteral("Поиск палитры..."));
                 }
+                if (!changed) break;
             }
+            emit progress(12 + int(46.0 * (r + 1) / restarts), QStringLiteral("Поиск палитры..."));
         }
     }
     if (bestCent.isEmpty() || isInterruptionRequested()) return;
 
-    // --- Палитра: в QColor, сортировка по яркости, снятие дублей ---
+    // --- Палитра: центроиды OKLab обратно в sRGB, затем сортировка и дедупликация ---
     {
         QVector<QColor> pal;
         pal.reserve(bestCent.size());
-        for (const F3& c : bestCent) {
-            pal.append(QColor(clamp(int(std::lround(c.r)), 0, 255),
-                              clamp(int(std::lround(c.g)), 0, 255),
-                              clamp(int(std::lround(c.b)), 0, 255)));
-        }
+        for (const Lab& c : bestCent) pal.append(fromOKLab(c));
         std::sort(pal.begin(), pal.end(), [](const QColor& a, const QColor& b) {
-            return a.lightness() < b.lightness();
+            const Lab la = toOKLab(rgbOf(a.rgb()));
+            const Lab lb = toOKLab(rgbOf(b.rgb()));
+            if (la.L != lb.L) return la.L < lb.L;
+            if (la.a != lb.a) return la.a < lb.a;
+            return la.b < lb.b;
         });
         QVector<QColor> uniq;
+        QVector<Lab> uniqLab;
         for (const QColor& c : pal) {
-            if (!uniq.isEmpty()) {
-                const QColor& p = uniq.last();
-                const int dr = c.red() - p.red(), dg = c.green() - p.green(), db = c.blue() - p.blue();
-                if (dr * dr + dg * dg + db * db < 28 * 28 && uniq.size() >= 2) continue;
+            const Lab lab = toOKLab(rgbOf(c.rgb()));
+            bool duplicate = false;
+            for (const Lab& accepted : uniqLab) {
+                if (dist2(lab, accepted) < 0.0004f) { // ΔE_OK < 0.02
+                    duplicate = true;
+                    break;
+                }
             }
-            uniq.append(c);
+            if (!duplicate) {
+                uniq.append(c);
+                uniqLab.append(lab);
+            }
         }
         plan_.palette = uniq;
     }
     emit progress(60, QStringLiteral("Палитра: %1 цветов").arg(plan_.palette.size()));
 
-    // Локальный доступ к палитре в F3
-    QVector<F3> palF;
-    palF.reserve(plan_.palette.size());
-    for (const QColor& c : plan_.palette) palF.append(pxOf(c.rgb()));
+    // Палитра в OKLab нужна, чтобы назначать близкие по восприятию цвета.
+    QVector<Lab> palLab;
+    palLab.reserve(plan_.palette.size());
+    for (const QColor& c : plan_.palette) palLab.append(toOKLab(rgbOf(c.rgb())));
+
+    // LUT 32³: сложные OKLab-преобразования выполняются один раз на цветовой
+    // корзине, а не повторяются для каждого из сотен тысяч мазков.
+    constexpr int kColorLutSize = 32 * 32 * 32;
+    QVector<QRgb> blockColorLut(kColorLutSize);
+    QVector<QRgb> detailColorLut(kColorLutSize);
+    QVector<quint8> paletteIndexLut(kColorLutSize);
+    for (int ri = 0; ri < 32; ++ri) {
+        for (int gi = 0; gi < 32; ++gi) {
+            for (int bi = 0; bi < 32; ++bi) {
+                const int index = (ri * 32 + gi) * 32 + bi;
+                const RGB sample{float(ri * 8 + 4), float(gi * 8 + 4), float(bi * 8 + 4)};
+                const Lab cellLab = toOKLab(sample);
+                const int paletteIndex = nearestOf(palLab, cellLab);
+                const Lab& pc = palLab[paletteIndex];
+                paletteIndexLut[index] = quint8(paletteIndex);
+                const QColor block = fromOKLab(Lab{0.8f * pc.L + 0.2f * cellLab.L,
+                                                    0.8f * pc.a + 0.2f * cellLab.a,
+                                                    0.8f * pc.b + 0.2f * cellLab.b});
+                const QColor detail = fromOKLab(Lab{0.75f * pc.L + 0.25f * cellLab.L,
+                                                     0.75f * pc.a + 0.25f * cellLab.a,
+                                                     0.75f * pc.b + 0.25f * cellLab.b});
+                blockColorLut[index] = qRgb(block.red(), block.green(), block.blue());
+                detailColorLut[index] = qRgb(detail.red(), detail.green(), detail.blue());
+            }
+        }
+    }
 
     // --- Фоновая мозаика (крупные квадраты) ---
     emit progress(64, QStringLiteral("Разбиваю на фон..."));
@@ -311,22 +472,17 @@ void Thinker::run() {
                     }
                 }
                 if (n == 0) continue;
-                const F3 cellC{float(r / n), float(g / n), float(b / n)};
-                const F3& pc = palF[nearestOf(palF, cellC)];
-                // блок = 80% палитра + 20% оригинал
-                const F3 mix{0.8f * pc.r + 0.2f * cellC.r,
-                             0.8f * pc.g + 0.2f * cellC.g,
-                             0.8f * pc.b + 0.2f * cellC.b};
+                const RGB cellC{float(r / n), float(g / n), float(b / n)};
+                const QRgb mix = blockColorLut[rgbLutIndex(cellC)];
                 Stroke st2;
                 st2.x = float(bx + bs / 2);
                 st2.y = float(by + bs / 2);
                 st2.w = float(bs) * 1.06f;
                 st2.h = float(bs) * 1.06f;
                 st2.angle = aj(rng);
-                st2.color = QColor(clamp(int(mix.r), 0, 255),
-                                   clamp(int(mix.g), 0, 255),
-                                   clamp(int(mix.b), 0, 255), 255);
+                st2.color = QColor(qRed(mix), qGreen(mix), qBlue(mix), 255);
                 st2.pass = 0;
+                st2.paletteIndex = qint8(paletteIndexLut[rgbLutIndex(cellC)]);
                 plan_.strokes.append(st2);
             }
             if ((row & 7) == 0) {
@@ -345,6 +501,7 @@ void Thinker::run() {
 
         struct Cell {
             int row, col;
+            double priority = 0.0;
         };
         QVector<Cell> cells;
         cells.reserve(rows * cols);
@@ -352,27 +509,49 @@ void Thinker::run() {
             // змейка: чётные ряды вперёд, нечётные назад
             for (int i = 0; i < cols; ++i) {
                 const int col = (row % 2 == 0) ? i : (cols - 1 - i);
-                cells.append(Cell{row, col});
+                cells.append(Cell{row, col, 0.0});
             }
         }
 
-        // отбор нужного количества (покрытие %)
-        std::shuffle(cells.begin(), cells.end(), rng);
         const int want = std::max(1, int(cells.size() * s.coverage / 100.0));
         const bool extra = want > cells.size();
         QVector<Cell> chosen;
         chosen.reserve(want);
-        for (int i = 0; i < want; ++i) chosen.append(cells[i % cells.size()]);
+        if (want < cells.size()) {
+            // При редком покрытии чаще оставляем мазки на контурах и контрастных
+            // деталях, но случайная составляющая сохраняет живое разнообразие.
+            std::uniform_real_distribution<double> unit(1.0e-6, 1.0);
+            for (Cell& c : cells) {
+                const int cx = std::min(c.col * cell + cell / 2, W - 1);
+                const int cy = std::min(c.row * cell + cell / 2, H - 1);
+                const int d = std::max(2, cell);
+                const int gx = int(lum[size_t(cy) * W + std::min(W - 1, cx + d)]) -
+                               int(lum[size_t(cy) * W + std::max(0, cx - d)]);
+                const int gy = int(lum[size_t(std::min(H - 1, cy + d)) * W + cx]) -
+                               int(lum[size_t(std::max(0, cy - d)) * W + cx]);
+                const double edge = std::sqrt(double(gx) * gx + double(gy) * gy);
+                const double weight = 0.8 + 1.8 * std::min(1.0, edge / 96.0);
+                c.priority = -std::log(unit(rng)) / weight;
+            }
+            std::partial_sort(cells.begin(), cells.begin() + want, cells.end(),
+                              [](const Cell& a, const Cell& b) { return a.priority < b.priority; });
+            for (int i = 0; i < want; ++i) chosen.append(cells[i]);
+        } else {
+            std::shuffle(cells.begin(), cells.end(), rng);
+            for (int i = 0; i < want; ++i) chosen.append(cells[i % cells.size()]);
+        }
         // вернуть к порядку змейки
         std::sort(chosen.begin(), chosen.end(), [](const Cell& a, const Cell& b) {
             if (a.row != b.row) return a.row < b.row;
             return (a.row % 2 == 0) ? a.col < b.col : a.col > b.col;
         });
 
-        std::uniform_real_distribution<float> jit(-10.0f, 10.0f);
+        std::uniform_int_distribution<int> colorDither(-2, 2);
         std::uniform_real_distribution<float> szJ(0.85f, 1.15f);
         std::uniform_real_distribution<float> hJ(0.45f, 0.68f);
         std::uniform_real_distribution<float> aJ(-7.0f, 7.0f);
+        std::uniform_real_distribution<float> flatAngle(-90.0f, 90.0f);
+        std::uniform_int_distribution<int> brushShape(0, 2);
 
         int done = 0;
         for (const Cell& c : chosen) {
@@ -393,36 +572,53 @@ void Thinker::run() {
                 r += qRed(line[xx]); g += qGreen(line[xx]); b += qBlue(line[xx]);
                 ++n;
             }
-            const F3 cellC{float(r / n), float(g / n), float(b / n)};
-            const F3& pc = palF[nearestOf(palF, cellC)];
-            // 75% палитра + 25% оригинал + дрожание — живописный набор цвета
-            F3 mix{0.75f * pc.r + 0.25f * cellC.r + jit(rng),
-                   0.75f * pc.g + 0.25f * cellC.g + jit(rng),
-                   0.75f * pc.b + 0.25f * cellC.b + jit(rng)};
+            const RGB cellC{float(r / n), float(g / n), float(b / n)};
+            const QRgb baseColor = detailColorLut[rgbLutIndex(cellC)];
+            const QColor strokeColor(
+                std::clamp(qRed(baseColor) + colorDither(rng), 0, 255),
+                std::clamp(qGreen(baseColor) + colorDither(rng), 0, 255),
+                std::clamp(qBlue(baseColor) + colorDither(rng), 0, 255));
 
-            // направление вдоль границ (перпендикуляр градиенту)
+            // Структурный тензор усредняет направление границы вокруг ячейки,
+            // поэтому мазки лучше следуют контурам, а не реагируют на шум одного пикселя.
             const int d = std::max(2, cell);
-            const int xm = std::max(0, cx - d), xp = std::min(W - 1, cx + d);
-            const int ym = std::max(0, cy - d), yp = std::min(H - 1, cy + d);
-            const int gx = int(lum[size_t(cy) * W + xp]) - int(lum[size_t(cy) * W + xm]);
-            const int gy = int(lum[size_t(yp) * W + cx]) - int(lum[size_t(ym) * W + cx]);
-            float ang;
-            if (gx == 0 && gy == 0) {
-                ang = aJ(rng) * 6.0f; // гладкая зона — лёгкий случайный разброс
-            } else {
-                ang = std::atan2(float(gy), float(gx)) * kRadToDeg + 90.0f + aJ(rng);
+            const int radius = std::max(1, cell / 2);
+            const int ox[5] = {0, -radius, radius, 0, 0};
+            const int oy[5] = {0, 0, 0, -radius, radius};
+            double jxx = 0, jyy = 0, jxy = 0;
+            for (int q = 0; q < 5; ++q) {
+                const int px = std::min(std::max(cx + ox[q], 0), W - 1);
+                const int py = std::min(std::max(cy + oy[q], 0), H - 1);
+                const int gx = int(lum[size_t(py) * W + std::min(W - 1, px + d)]) -
+                               int(lum[size_t(py) * W + std::max(0, px - d)]);
+                const int gy = int(lum[size_t(std::min(H - 1, py + d)) * W + px]) -
+                               int(lum[size_t(std::max(0, py - d)) * W + px]);
+                jxx += double(gx) * gx;
+                jyy += double(gy) * gy;
+                jxy += double(gx) * gy;
             }
+            const double trace = jxx + jyy;
+            const float coherence = trace > 0.0
+                ? float(std::sqrt((jxx - jyy) * (jxx - jyy) + 4.0 * jxy * jxy) / trace)
+                : 0.0f;
+            const float edgeStrength = float(std::min(1.0, std::sqrt(trace / 5.0) / 80.0));
+            const float ang = coherence < 0.12f
+                ? flatAngle(rng)
+                : 0.5f * std::atan2(float(2.0 * jxy), float(jxx - jyy)) * kRadToDeg +
+                      90.0f + aJ(rng);
 
             Stroke st2;
             st2.x = float(cx);
             st2.y = float(cy);
-            st2.w = float(cell) * 2.0f * sizeMul * szJ(rng) * (extra ? 0.7f : 1.0f);
-            st2.h = st2.w * hJ(rng);
+            // Крупнее в спокойных областях, мельче у резких контуров.
+            st2.w = float(cell) * 2.0f * sizeMul * szJ(rng) *
+                    (1.15f - 0.45f * edgeStrength) * (extra ? 0.7f : 1.0f);
+            st2.h = st2.w * hJ(rng) * (1.15f - 0.35f * coherence);
             st2.angle = ang;
-            st2.color = QColor(clamp(int(mix.r), 0, 255),
-                               clamp(int(mix.g), 0, 255),
-                               clamp(int(mix.b), 0, 255), 250);
+            st2.color = QColor(strokeColor.red(), strokeColor.green(), strokeColor.blue(), 250);
             st2.pass = 1;
+            st2.shape = quint8(brushShape(rng));
+            st2.paletteIndex = qint8(paletteIndexLut[rgbLutIndex(cellC)]);
             plan_.strokes.append(st2);
 
             ++done;

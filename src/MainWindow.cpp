@@ -3,6 +3,12 @@
 
 #include <QApplication>
 #include <QCheckBox>
+#include <QGuiApplication>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPointF>
+#include <QScreen>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -30,6 +36,7 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QSaveFile>
 #include <QSlider>
 #include <QSpinBox>
 #include <QPair>
@@ -39,7 +46,90 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <functional>
+#include <utility>
+
 namespace {
+
+class ScreenRegionOverlay final : public QWidget {
+public:
+    ScreenRegionOverlay(const QRect& desktop, std::function<void(const QRect&)> selected,
+                        QWidget* owner)
+        : QWidget(owner, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool),
+          selected_(std::move(selected)) {
+        setGeometry(desktop);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setMouseTracking(true);
+        setFocusPolicy(Qt::StrongFocus);
+        setCursor(Qt::CrossCursor);
+        setWindowTitle(QStringLiteral("Выбор области экрана"));
+        show();
+        raise();
+        activateWindow();
+        setFocus();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(0, 0, 0, 96));
+        p.setPen(Qt::white);
+        p.setBrush(QColor(25, 28, 36, 220));
+        const QRect banner(24, 24, std::min(560, width() - 48), 46);
+        p.drawRoundedRect(banner, 8, 8);
+        p.drawText(banner.adjusted(12, 0, -8, 0), Qt::AlignVCenter | Qt::AlignLeft,
+                   QStringLiteral("Перетащите мышью прямоугольник области Rust · Esc — отмена"));
+        if (selecting_) {
+            const QRect r = QRect(mapFromGlobal(start_), mapFromGlobal(current_)).normalized();
+            p.setPen(QPen(QColor(255, 210, 80), 2, Qt::DashLine));
+            p.setBrush(QColor(255, 210, 80, 36));
+            p.drawRect(r);
+            p.setPen(Qt::white);
+            p.drawText(QPointF(r.topLeft() + QPoint(4, -6)),
+                       QStringLiteral("%1 × %2").arg(r.width()).arg(r.height()));
+        }
+    }
+
+    void mousePressEvent(QMouseEvent* e) override {
+        if (e->button() != Qt::LeftButton) return;
+        start_ = mapToGlobal(e->pos());
+        current_ = start_;
+        selecting_ = true;
+        update();
+    }
+
+    void mouseMoveEvent(QMouseEvent* e) override {
+        if (!selecting_) return;
+        current_ = mapToGlobal(e->pos());
+        update();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        if (!selecting_ || e->button() != Qt::LeftButton) return;
+        current_ = mapToGlobal(e->pos());
+        const QRect chosen = QRect(start_, current_).normalized();
+        selecting_ = false;
+        if (chosen.width() >= 2 && chosen.height() >= 2 && selected_) selected_(chosen);
+        close();
+        deleteLater();
+    }
+
+    void keyPressEvent(QKeyEvent* e) override {
+        if (e->key() == Qt::Key_Escape) {
+            close();
+            deleteLater();
+            return;
+        }
+        QWidget::keyPressEvent(e);
+    }
+
+private:
+    std::function<void(const QRect&)> selected_;
+    QPoint start_;
+    QPoint current_;
+    bool selecting_ = false;
+};
 
 QWidget* sliderRow(QSlider* s, QLabel* l) {
     auto* w = new QWidget;
@@ -78,17 +168,20 @@ QJsonObject settingsToJson(const Settings& s) {
 
 Settings settingsFromJson(const QJsonObject& o) {
     Settings s;
-    s.width = o.value(QStringLiteral("w")).toInt(s.width);
-    s.height = o.value(QStringLiteral("h")).toInt(s.height);
-    s.paletteSize = o.value(QStringLiteral("palette")).toInt(s.paletteSize);
-    s.quality = o.value(QStringLiteral("quality")).toInt(s.quality);
-    s.coverage = o.value(QStringLiteral("coverage")).toInt(s.coverage);
-    s.strokeSize = o.value(QStringLiteral("strokeSize")).toInt(s.strokeSize);
-    s.cropMode = o.value(QStringLiteral("crop")).toInt(s.cropMode);
+    s.width = qBound(200, o.value(QStringLiteral("w")).toInt(s.width), 4096);
+    s.height = qBound(200, o.value(QStringLiteral("h")).toInt(s.height), 4096);
+    s.paletteSize = qBound(4, o.value(QStringLiteral("palette")).toInt(s.paletteSize), 24);
+    s.quality = qBound(0, o.value(QStringLiteral("quality")).toInt(s.quality), 2);
+    s.coverage = qBound(30, o.value(QStringLiteral("coverage")).toInt(s.coverage), 200);
+    s.strokeSize = qBound(40, o.value(QStringLiteral("strokeSize")).toInt(s.strokeSize), 200);
+    s.cropMode = qBound(0, o.value(QStringLiteral("crop")).toInt(s.cropMode), 2);
     s.bgFromImage = o.value(QStringLiteral("bgFromImage")).toBool(s.bgFromImage);
     s.bgHex = o.value(QStringLiteral("bg")).toString(s.bgHex);
-    s.seed = quint32(o.value(QStringLiteral("seed")).toInt(int(s.seed)));
-    s.speed = o.value(QStringLiteral("speed")).toInt(s.speed);
+    s.bgHex.remove(QRegularExpression(QStringLiteral("[^0-9A-Fa-f]")));
+    s.bgHex = s.bgHex.left(6).toUpper();
+    while (s.bgHex.size() < 6) s.bgHex.append(QLatin1Char('0'));
+    s.seed = quint32(qBound(0, o.value(QStringLiteral("seed")).toInt(int(s.seed)), 999999));
+    s.speed = qBound(100, o.value(QStringLiteral("speed")).toInt(s.speed), 4000);
     return s;
 }
 
@@ -128,6 +221,22 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     preview_->setFixedSize(310, 150);
     preview_->setAlignment(Qt::AlignCenter);
     pv->addWidget(preview_, 0, Qt::AlignHCenter);
+
+    // --- область экрана Rust ---
+    auto* rustArea = new QGroupBox(QStringLiteral("Rust — область рисования"));
+    auto* rustLayout = new QVBoxLayout(rustArea);
+    auto* selectAreaBtn = new QPushButton(QStringLiteral("Выбрать область на экране…"));
+    screenRegionLbl_ = new QLabel(QStringLiteral("Область не выбрана"));
+    screenRegionLbl_->setObjectName(QStringLiteral("hint"));
+    screenRegionLbl_->setWordWrap(true);
+    exportRustPlanBtn_ = new QPushButton(QStringLiteral("Экспорт плана для Rust (JSON)"));
+    exportRustPlanBtn_->setEnabled(false);
+    connect(selectAreaBtn, &QPushButton::clicked, this, &MainWindow::selectScreenRegion);
+    connect(exportRustPlanBtn_, &QPushButton::clicked, this, &MainWindow::exportRustPlan);
+    rustLayout->addWidget(selectAreaBtn);
+    rustLayout->addWidget(screenRegionLbl_);
+    rustLayout->addWidget(exportRustPlanBtn_);
+    pv->addWidget(rustArea);
 
     // --- 2 стороны ---
     auto* g1 = new QGroupBox(QStringLiteral("Картина — 2 стороны"));
@@ -322,13 +431,30 @@ void MainWindow::openImage() {
 }
 
 void MainWindow::loadImage(const QString& path) {
-    QImage img(path);
+    QImageReader reader(path);
+    reader.setAutoTransform(true); // учитывать EXIF orientation у JPEG
+    const QImage img = reader.read();
     if (img.isNull()) {
         QMessageBox::warning(this, QStringLiteral("Painter"),
-                             QStringLiteral("Не удалось открыть:\n%1").arg(path));
+                             QStringLiteral("Не удалось открыть:\n%1\n\n%2")
+                                 .arg(path, reader.errorString()));
         return;
     }
+
+    if (thinking_ || (thinker_ && thinker_->isRunning()) ||
+        (canvas_ && (canvas_->isPainting() || canvas_->isPaused()))) {
+        stopRender();
+    }
     source_ = img;
+    if (canvas_) {
+        canvas_->setPlan(PaintPlan{});
+        setUiState(false, false);
+        buildPaletteRows({});
+        progress_->setRange(0, 100);
+        progress_->setFormat(QStringLiteral("%p%"));
+        progress_->setValue(0);
+        phaseLbl_->setText(QStringLiteral("Ожидание"));
+    }
     preview_->setPixmap(QPixmap::fromImage(source_)
                             .scaled(preview_->size() - QSize(8, 8),
                                     Qt::KeepAspectRatio, Qt::SmoothTransformation));
@@ -386,6 +512,7 @@ void MainWindow::startRender() {
     phaseLbl_->setText(QStringLiteral("Думает..."));
     setUiState(true, false);
     statusBar()->showMessage(QStringLiteral("Обдумываю картинку..."), 0);
+    thinking_ = true;
     thinker_->start();
 }
 
@@ -402,9 +529,13 @@ void MainWindow::togglePause() {
 }
 
 void MainWindow::stopRender() {
-    if (thinker_ && thinker_->isRunning()) {
-        thinker_->requestInterruption();
-        thinker_->wait(5000);
+    if (thinking_) {
+        ignoreNextThinkerFinished_ = true;
+        if (thinker_ && thinker_->isRunning()) {
+            thinker_->requestInterruption();
+            thinker_->wait();
+        }
+        thinking_ = false;
     }
     canvas_->stopPainting();
     setUiState(false, false);
@@ -450,6 +581,148 @@ void MainWindow::randomizeSeed() {
     seedSpin_->setValue(int(QRandomGenerator::global()->bounded(1000000)));
 }
 
+void MainWindow::selectScreenRegion() {
+    QRect desktop;
+    for (QScreen* screen : QGuiApplication::screens()) {
+        desktop = desktop.isNull() ? screen->geometry() : desktop.united(screen->geometry());
+    }
+    if (desktop.isNull()) {
+        QMessageBox::warning(this, QStringLiteral("Painter"),
+                             QStringLiteral("Не удалось определить геометрию экранов."));
+        return;
+    }
+
+    new ScreenRegionOverlay(desktop, [this](const QRect& area) {
+        screenRegionX_ = area.x();
+        screenRegionY_ = area.y();
+        screenRegionW_ = area.width();
+        screenRegionH_ = area.height();
+        screenRegionLbl_->setText(
+            QStringLiteral("Экранные координаты: X:%1  Y:%2  ·  %3 × %4 лог. px")
+                .arg(screenRegionX_).arg(screenRegionY_)
+                .arg(screenRegionW_).arg(screenRegionH_));
+        exportRustPlanBtn_->setEnabled(canvas_ && canvas_->hasPlan());
+        statusBar()->showMessage(QStringLiteral("Область Rust выбрана (%1×%2)")
+                                     .arg(screenRegionW_).arg(screenRegionH_), 4000);
+    }, this);
+}
+
+void MainWindow::exportRustPlan() {
+    if (!canvas_ || !canvas_->hasPlan() || screenRegionW_ <= 0 || screenRegionH_ <= 0) return;
+    const PaintPlan& plan = canvas_->plan();
+    if (plan.base.isNull()) return;
+
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Экспорт координат для Rust"),
+        QDir::homePath() + QStringLiteral("/rust_paint_plan.json"),
+        QStringLiteral("JSON (*.json)"));
+    if (path.isEmpty()) return;
+
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(this, QStringLiteral("Painter"),
+                             QStringLiteral("Не удалось создать файл:\n%1").arg(path));
+        return;
+    }
+
+    QJsonObject root;
+    root[QStringLiteral("format")] = QStringLiteral("Painter Rust stroke map v1");
+    root[QStringLiteral("coordinateSystem")] = QStringLiteral("Qt logical desktop pixels");
+    QJsonObject target;
+    target[QStringLiteral("x1")] = screenRegionX_;
+    target[QStringLiteral("y1")] = screenRegionY_;
+    target[QStringLiteral("x2")] = screenRegionX_ + screenRegionW_ - 1;
+    target[QStringLiteral("y2")] = screenRegionY_ + screenRegionH_ - 1;
+    target[QStringLiteral("width")] = screenRegionW_;
+    target[QStringLiteral("height")] = screenRegionH_;
+    root[QStringLiteral("target")] = target;
+    root[QStringLiteral("imageWidth")] = plan.base.width();
+    root[QStringLiteral("imageHeight")] = plan.base.height();
+    root[QStringLiteral("strokeCount")] = plan.strokes.size();
+    const double scale = std::min(double(screenRegionW_) / plan.base.width(),
+                                  double(screenRegionH_) / plan.base.height());
+    const double drawW = plan.base.width() * scale;
+    const double drawH = plan.base.height() * scale;
+    const double offsetX = (screenRegionW_ - drawW) / 2.0;
+    const double offsetY = (screenRegionH_ - drawH) / 2.0;
+    QJsonObject mappedContent;
+    mappedContent[QStringLiteral("x")] = screenRegionX_ + offsetX;
+    mappedContent[QStringLiteral("y")] = screenRegionY_ + offsetY;
+    mappedContent[QStringLiteral("width")] = drawW;
+    mappedContent[QStringLiteral("height")] = drawH;
+    root[QStringLiteral("mappedContent")] = mappedContent;
+
+    QByteArray prefix = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    if (!prefix.isEmpty() && prefix.endsWith('}')) prefix.chop(1);
+    prefix += ",\"strokes\":[";
+    if (file.write(prefix) != prefix.size()) {
+        file.cancelWriting();
+        QMessageBox::warning(this, QStringLiteral("Painter"),
+                             QStringLiteral("Не удалось записать файл."));
+        return;
+    }
+
+    for (int i = 0; i < plan.strokes.size(); ++i) {
+        const Stroke& stroke = plan.strokes[i];
+        QJsonObject item;
+        item[QStringLiteral("x")] = screenRegionX_ + offsetX + stroke.x * scale;
+        item[QStringLiteral("y")] = screenRegionY_ + offsetY + stroke.y * scale;
+        item[QStringLiteral("width")] = stroke.w * scale;
+        item[QStringLiteral("height")] = stroke.h * scale;
+        item[QStringLiteral("angleDegrees")] = stroke.angle;
+        item[QStringLiteral("hex")] = colorToHex(stroke.color);
+        item[QStringLiteral("paletteIndex")] = int(stroke.paletteIndex);
+        item[QStringLiteral("shape")] = int(stroke.shape);
+        item[QStringLiteral("layer")] = int(stroke.pass);
+        const QByteArray encoded = QJsonDocument(item).toJson(QJsonDocument::Compact);
+        if ((i > 0 && file.write(",", 1) != 1) || file.write(encoded) != encoded.size()) {
+            file.cancelWriting();
+            QMessageBox::warning(this, QStringLiteral("Painter"),
+                                 QStringLiteral("Не удалось записать файл."));
+            return;
+        }
+    }
+    if (file.write("]}", 2) != 2 || !file.commit()) {
+        QMessageBox::warning(this, QStringLiteral("Painter"),
+                             QStringLiteral("Не удалось завершить запись файла."));
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("План (%1 мазков) сохранён: %2")
+                                 .arg(plan.strokes.size()).arg(path), 6000);
+}
+
+void MainWindow::editPaletteHex(int index, QLineEdit* edit) {
+    if (!canvas_ || !canvas_->hasPlan() || !edit) return;
+    if (index < 0 || index >= canvas_->palette().size()) return;
+    if (!edit->hasAcceptableInput()) {
+        edit->setText(colorToHex(canvas_->palette()[index]));
+        return;
+    }
+    const QColor color(QStringLiteral("#") + edit->text());
+    if (!color.isValid()) {
+        edit->setText(colorToHex(canvas_->palette()[index]));
+        return;
+    }
+
+    if (canvas_->palette()[index] == color) return;
+    canvas_->setPaletteColor(index, color);
+    edit->setText(colorToHex(color));
+    edit->setCursorPosition(0);
+    if (index < paletteSwatches_.size()) {
+        paletteSwatches_[index]->setStyleSheet(
+            QStringLiteral("background-color:#%1;border:1px solid #3a3d49;border-radius:4px;")
+                .arg(colorToHex(color)));
+    }
+    progress_->setRange(0, canvas_->total());
+    progress_->setFormat(QStringLiteral("%v / %m мазков"));
+    progress_->setValue(0);
+    phaseLbl_->setText(QStringLiteral("Перерисовываю с новой палитрой…"));
+    paintTimer_.restart();
+    setUiState(false, true);
+    statusBar()->showMessage(QStringLiteral("HEX обновлён; перерисовываю мазки…"), 4000);
+    canvas_->startPainting(speedSlider_->value());
+}
+
 // ---------------------------------------------------------------- пресеты
 
 QString MainWindow::presetsDir() const {
@@ -459,7 +732,6 @@ QString MainWindow::presetsDir() const {
 bool MainWindow::seedDefaultPresets() {
     QDir d(presetsDir());
     if (!d.mkpath(QStringLiteral("."))) return false;
-    if (!d.entryList({QStringLiteral("*.json")}, QDir::Files).isEmpty()) return false;
 
     Settings a;
     a.width = 1280; a.height = 720; a.quality = 1;
@@ -469,19 +741,28 @@ bool MainWindow::seedDefaultPresets() {
     Settings c;
     c.width = 1080; c.height = 1920; c.quality = 2; c.coverage = 130;
     c.strokeSize = 85; c.seed = 99;
+    Settings rust;
+    rust.width = 1920; rust.height = 1080; rust.paletteSize = 16;
+    rust.quality = 2; rust.coverage = 115; rust.strokeSize = 75;
+    rust.speed = 1400; rust.seed = 2025;
 
     const QVector<QPair<QString, Settings>> defs = {
         {QStringLiteral("Классика 16:9"), a},
         {QStringLiteral("Квадрат 1:1"), b},
         {QStringLiteral("Вертикаль 9:16"), c},
+        {QStringLiteral("Rust — игровой кадр"), rust},
     };
+    bool created = false;
     for (const auto& pr : defs) {
-        QFile f(presetsDir() + QLatin1Char('/') + pr.first + QStringLiteral(".json"));
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write(QJsonDocument(settingsToJson(pr.second)).toJson());
+        const QString path = presetsDir() + QLatin1Char('/') + pr.first + QStringLiteral(".json");
+        if (QFileInfo::exists(path)) continue; // пользовательские и существующие пресеты не трогаем
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly) &&
+            f.write(QJsonDocument(settingsToJson(pr.second)).toJson()) >= 0) {
+            created = true;
         }
     }
-    return true;
+    return created;
 }
 
 void MainWindow::refreshPresets(const QString& select) {
@@ -551,12 +832,18 @@ void MainWindow::deletePreset() {
 // ---------------------------------------------------------------- обдумывание / рисование
 
 void MainWindow::onThinkerProgress(int pct, const QString& phase) {
+    if (ignoreNextThinkerFinished_) return;
     progress_->setValue(pct);
     phaseLbl_->setText(phase);
 }
 
 void MainWindow::onThinkerFinished() {
+    if (ignoreNextThinkerFinished_) {
+        ignoreNextThinkerFinished_ = false;
+        return;
+    }
     if (thinker_->isRunning()) return; // уже запущен новый цикл — этот устарел
+    thinking_ = false;
     const PaintPlan& plan = thinker_->plan();
     if (!plan.valid) {
         setUiState(false, false);
@@ -610,6 +897,7 @@ void MainWindow::setUiState(bool thinking, bool painting) {
     pauseBtn_->setText(QStringLiteral("⏸ Пауза"));
     stopBtn_->setEnabled(thinking || painting);
     exportBtn_->setEnabled(canvas_->hasPlan());
+    exportRustPlanBtn_->setEnabled(canvas_->hasPlan() && screenRegionW_ > 0 && screenRegionH_ > 0);
     presetCombo_->setEnabled(!thinking && !painting);
 }
 
@@ -619,6 +907,7 @@ void MainWindow::buildPaletteRows(const QVector<QColor>& palette) {
         delete it;
     }
     paletteEdits_.clear();
+    paletteSwatches_.clear();
 
     auto* hint = new QLabel(palette.isEmpty()
                                 ? QStringLiteral("Появится после обдумывания. «Copy» — копировать HEX.")
@@ -628,7 +917,8 @@ void MainWindow::buildPaletteRows(const QVector<QColor>& palette) {
     hint->setWordWrap(true);
     paletteLayout_->addWidget(hint);
 
-    for (const QColor& c : palette) {
+    for (int paletteIndex = 0; paletteIndex < palette.size(); ++paletteIndex) {
+        const QColor& c = palette[paletteIndex];
         const QString hex = colorToHex(c);
         auto* row = new QWidget;
         auto* h = new QHBoxLayout(row);
@@ -642,17 +932,20 @@ void MainWindow::buildPaletteRows(const QVector<QColor>& palette) {
                               .arg(hex));
 
         auto* ed = new QLineEdit(hex);
-        ed->setReadOnly(true);
-        ed->setInputMask(QStringLiteral("HHHHHH"));
+        ed->setInputMask(QStringLiteral(">HHHHHH"));
         ed->setCursorPosition(0);
         ed->setAlignment(Qt::AlignCenter);
+        ed->setToolTip(QStringLiteral("Измените HEX — палитра будет перерисована"));
+        connect(ed, &QLineEdit::editingFinished, this,
+                [this, paletteIndex, ed]() { editPaletteHex(paletteIndex, ed); });
 
         auto* cp = new QPushButton(QStringLiteral("Copy"));
         cp->setFixedWidth(50);
-        cp->setToolTip(QStringLiteral("Скопировать HEX: %1").arg(hex));
-        connect(cp, &QPushButton::clicked, this, [this, hex]() {
-            QApplication::clipboard()->setText(hex);
-            statusBar()->showMessage(QStringLiteral("Скопировано: %1").arg(hex), 3000);
+        cp->setToolTip(QStringLiteral("Скопировать текущий HEX"));
+        connect(cp, &QPushButton::clicked, this, [this, ed]() {
+            const QString currentHex = ed->text().trimmed().toUpper();
+            QApplication::clipboard()->setText(currentHex);
+            statusBar()->showMessage(QStringLiteral("Скопировано: %1").arg(currentHex), 3000);
         });
 
         h->addWidget(sw);
@@ -660,6 +953,7 @@ void MainWindow::buildPaletteRows(const QVector<QColor>& palette) {
         h->addWidget(cp);
         paletteLayout_->addWidget(row);
         paletteEdits_.append(ed);
+        paletteSwatches_.append(sw);
     }
     paletteLayout_->addStretch(1);
 }
@@ -690,8 +984,9 @@ void MainWindow::dropEvent(QDropEvent* e) {
 void MainWindow::closeEvent(QCloseEvent* e) {
     if (thinker_ && thinker_->isRunning()) {
         thinker_->requestInterruption();
-        thinker_->wait(3000);
+        thinker_->wait();
     }
+    thinking_ = false;
     if (canvas_) canvas_->stopPainting();
     QMainWindow::closeEvent(e);
 }

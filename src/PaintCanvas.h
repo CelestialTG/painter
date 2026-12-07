@@ -4,6 +4,7 @@
 
 #include <QWidget>
 #include <QTimer>
+#include <QElapsedTimer>
 
 // Рабочая зона: база (картинка) + постепенная отрисовка мазков
 class PaintCanvas : public QWidget {
@@ -13,6 +14,9 @@ public:
 
     void setPlan(const PaintPlan& plan); // сброс и подготовка
     bool hasPlan() const { return plan_.valid; }
+    const QVector<QColor>& palette() const { return plan_.palette; }
+    const PaintPlan& plan() const { return plan_; }
+    void setPaletteColor(int index, const QColor& color);
 
     void startPainting(double strokesPerSecond);
     void pausePainting();
@@ -39,6 +43,7 @@ private:
     PaintPlan plan_;
     QImage canvas_;
     QTimer* timer_ = nullptr;
+    QElapsedTimer tickClock_;
     int idx_ = 0;
     double acc_ = 0;
     double rate_ = 900;

@@ -39,6 +39,9 @@ private:
     void exportPng();
     void copyAllHex();
     void randomizeSeed();
+    void selectScreenRegion();
+    void exportRustPlan();
+    void editPaletteHex(int index, QLineEdit* edit);
     void savePreset();
     void deletePreset();
     void loadPreset(const QString& name);
@@ -62,9 +65,16 @@ private:
     QElapsedTimer thinkTimer_;
     QElapsedTimer paintTimer_;
     qint64 thinkMs_ = 0;
+    bool thinking_ = false;
+    bool ignoreNextThinkerFinished_ = false;
 
     // виджеты панели
     QLabel* preview_ = nullptr;
+    QLabel* screenRegionLbl_ = nullptr;
+    int screenRegionX_ = 0;
+    int screenRegionY_ = 0;
+    int screenRegionW_ = 0;
+    int screenRegionH_ = 0;
     QSpinBox* widthSpin_ = nullptr;
     QSpinBox* heightSpin_ = nullptr;
     QComboBox* crop_ = nullptr;
@@ -83,9 +93,11 @@ private:
     QPushButton* pauseBtn_ = nullptr;
     QPushButton* stopBtn_ = nullptr;
     QPushButton* exportBtn_ = nullptr;
+    QPushButton* exportRustPlanBtn_ = nullptr;
     QProgressBar* progress_ = nullptr;
     QLabel* phaseLbl_ = nullptr;
     QComboBox* presetCombo_ = nullptr;
     QVBoxLayout* paletteLayout_ = nullptr;
     QVector<QLineEdit*> paletteEdits_;
+    QVector<QLabel*> paletteSwatches_;
 };

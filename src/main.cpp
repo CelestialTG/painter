@@ -2,6 +2,7 @@
 #include "Pipeline.h"
 
 #include <QApplication>
+#include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QDir>
 #include <QPainter>
@@ -123,7 +124,11 @@ int runSelfTest() {
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
-        if (qstrcmp(argv[i], "--selftest") == 0) return runSelfTest();
+        if (qstrcmp(argv[i], "--selftest") == 0) {
+            // QCoreApplication нужна в том числе для загрузки image I/O plugins.
+            QCoreApplication app(argc, argv);
+            return runSelfTest();
+        }
     }
 
     QApplication app(argc, argv);

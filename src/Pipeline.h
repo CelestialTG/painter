@@ -28,6 +28,8 @@ struct Stroke {
     float angle = 0;         // градусы
     QColor color;
     quint8 pass = 1;         // 0 — фоновая мозаика, 1 — детальные мазки
+    quint8 shape = 0;        // вариация формы кисти для детального прохода
+    qint8 paletteIndex = -1; // индекс HEX-цвета, которым окрашен мазок
 };
 
 struct PaintPlan {

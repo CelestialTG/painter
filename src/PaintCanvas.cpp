@@ -2,6 +2,10 @@
 
 #include <QPainter>
 #include <QPaintEvent>
+#include <QRectF>
+
+#include <algorithm>
+#include <cmath>
 
 PaintCanvas::PaintCanvas(QWidget* parent) : QWidget(parent) {
     timer_ = new QTimer(this);
@@ -22,6 +26,23 @@ void PaintCanvas::setPlan(const PaintPlan& plan) {
     emit paintProgress(0, plan_.strokes.size());
 }
 
+void PaintCanvas::setPaletteColor(int index, const QColor& color) {
+    if (!plan_.valid || !color.isValid() || index < 0 || index >= plan_.palette.size()) return;
+    plan_.palette[index] = color;
+    for (Stroke& stroke : plan_.strokes) {
+        if (stroke.paletteIndex == index) {
+            stroke.color = QColor(color.red(), color.green(), color.blue(), stroke.color.alpha());
+        }
+    }
+    timer_->stop();
+    paused_ = false;
+    idx_ = 0;
+    acc_ = 0;
+    canvas_ = plan_.base.copy();
+    update();
+    emit paintProgress(0, plan_.strokes.size());
+}
+
 void PaintCanvas::startPainting(double strokesPerSecond) {
     if (!plan_.valid) return;
     rate_ = std::max(10.0, strokesPerSecond);
@@ -31,6 +52,7 @@ void PaintCanvas::startPainting(double strokesPerSecond) {
     }
     paused_ = false;
     acc_ = 0;
+    tickClock_.start();
     timer_->start();
     update();
 }
@@ -43,6 +65,7 @@ void PaintCanvas::pausePainting() {
 void PaintCanvas::resumePainting() {
     if (!plan_.valid || idx_ >= plan_.strokes.size()) return;
     paused_ = false;
+    tickClock_.start();
     timer_->start();
 }
 
@@ -70,19 +93,49 @@ void PaintCanvas::tick() {
         timer_->stop();
         return;
     }
-    acc_ += rate_ * 0.016;
+    // QTimer может срабатывать реже 16 ms, если UI занят. Используем фактическое
+    // время и ограничиваем catch-up, чтобы после паузы окна не блокировать UI.
+    const qint64 elapsedMs = tickClock_.isValid() ? tickClock_.restart() : 16;
+    acc_ += rate_ * (std::min<qint64>(elapsedMs, 250) / 1000.0);
     int n = int(acc_);
     acc_ -= n;
 
     if (n > 0) {
         QPainter p(&canvas_);
         p.setRenderHint(QPainter::Antialiasing, true);
+        QRectF dirtyImage;
+        bool hasDirty = false;
         while (n-- > 0 && idx_ < plan_.strokes.size()) {
-            drawStroke(p, plan_.strokes[idx_]);
+            const Stroke& stroke = plan_.strokes[idx_];
+            drawStroke(p, stroke);
+            const qreal radius = std::sqrt(double(stroke.w) * stroke.w +
+                                           double(stroke.h) * stroke.h) * 0.5 + 2.0;
+            const QRectF bounds(stroke.x - radius, stroke.y - radius,
+                                radius * 2.0, radius * 2.0);
+            dirtyImage = hasDirty ? dirtyImage.united(bounds) : bounds;
+            hasDirty = true;
             ++idx_;
         }
         p.end();
-        update();
+
+        if (hasDirty) {
+            const qreal availW = width() - 16.0;
+            const qreal availH = height() - 16.0;
+            const qreal scale = std::min(availW / canvas_.width(), availH / canvas_.height());
+            if (scale > 0.0) {
+                const qreal offsetX = (width() - canvas_.width() * scale) / 2.0;
+                const qreal offsetY = (height() - canvas_.height() * scale) / 2.0;
+                const QRect dirtyWidget = QRectF(offsetX + dirtyImage.x() * scale,
+                                                  offsetY + dirtyImage.y() * scale,
+                                                  dirtyImage.width() * scale,
+                                                  dirtyImage.height() * scale)
+                                              .toAlignedRect().adjusted(-2, -2, 2, 2)
+                                              .intersected(rect());
+                update(dirtyWidget);
+            } else {
+                update();
+            }
+        }
         emit paintProgress(idx_, plan_.strokes.size());
     }
 
