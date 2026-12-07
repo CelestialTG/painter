@@ -1,0 +1,18 @@
+# Сборка
+build/
+cmake-build-*/
+*.obj
+*.o
+*.exe
+*.dll
+*.a
+*.lib
+
+# Qt/Creator
+*.user
+*.autosave
+CMakeLists.txt.user*
+
+# Артефакты
+selftest.png
+presets/

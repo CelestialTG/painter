@@ -1,0 +1,91 @@
+#pragma once
+
+#include "Pipeline.h"
+
+#include <QMainWindow>
+#include <QElapsedTimer>
+
+class QLabel;
+class QPushButton;
+class QSpinBox;
+class QComboBox;
+class QCheckBox;
+class QLineEdit;
+class QProgressBar;
+class QSlider;
+class QVBoxLayout;
+class PaintCanvas;
+class Thinker;
+class QCloseEvent;
+class QDragEnterEvent;
+class QDropEvent;
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit MainWindow(QWidget* parent = nullptr);
+
+protected:
+    void closeEvent(QCloseEvent* e) override;
+    void dragEnterEvent(QDragEnterEvent* e) override;
+    void dropEvent(QDropEvent* e) override;
+
+private:
+    void openImage();
+    void loadImage(const QString& path);
+    void startRender();
+    void togglePause();
+    void stopRender();
+    void exportPng();
+    void copyAllHex();
+    void randomizeSeed();
+    void savePreset();
+    void deletePreset();
+    void loadPreset(const QString& name);
+    void refreshPresets(const QString& select = QString());
+    bool seedDefaultPresets();
+
+    void onThinkerProgress(int pct, const QString& phase);
+    void onThinkerFinished();
+    void onPaintProgress(int painted, int total);
+    void onPaintingFinished();
+    void buildPaletteRows(const QVector<QColor>& palette);
+    void setUiState(bool thinking, bool painting);
+
+    Settings readSettings() const;
+    void applySettings(const Settings& s);
+    QString presetsDir() const;
+
+    QImage source_;
+    Thinker* thinker_ = nullptr;
+    PaintCanvas* canvas_ = nullptr;
+    QElapsedTimer thinkTimer_;
+    QElapsedTimer paintTimer_;
+    qint64 thinkMs_ = 0;
+
+    // виджеты панели
+    QLabel* preview_ = nullptr;
+    QSpinBox* widthSpin_ = nullptr;
+    QSpinBox* heightSpin_ = nullptr;
+    QComboBox* crop_ = nullptr;
+    QSpinBox* palSpin_ = nullptr;
+    QComboBox* qual_ = nullptr;
+    QSlider* covSlider_ = nullptr;
+    QLabel* covLbl_ = nullptr;
+    QSlider* szSlider_ = nullptr;
+    QLabel* szLbl_ = nullptr;
+    QCheckBox* chkBg_ = nullptr;
+    QLineEdit* bgEdit_ = nullptr;
+    QSpinBox* seedSpin_ = nullptr;
+    QSlider* speedSlider_ = nullptr;
+    QLabel* speedLbl_ = nullptr;
+    QPushButton* startBtn_ = nullptr;
+    QPushButton* pauseBtn_ = nullptr;
+    QPushButton* stopBtn_ = nullptr;
+    QPushButton* exportBtn_ = nullptr;
+    QProgressBar* progress_ = nullptr;
+    QLabel* phaseLbl_ = nullptr;
+    QComboBox* presetCombo_ = nullptr;
+    QVBoxLayout* paletteLayout_ = nullptr;
+    QVector<QLineEdit*> paletteEdits_;
+};
