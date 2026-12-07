@@ -329,7 +329,8 @@ Settings settingsFromJson(const QJsonObject& o) {
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
-    setWindowTitle(QStringLiteral("Painter — живопись по картинке"));
+    setWindowTitle(QStringLiteral("Painter %1 — живопись по картинке")
+                       .arg(QStringLiteral(PAINTER_VERSION)));
     resize(1360, 880);
     setAcceptDrops(true);
 
