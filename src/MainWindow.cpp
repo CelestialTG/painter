@@ -1,3 +1,13 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "MainWindow.h"
 #include "PaintCanvas.h"
 
@@ -47,15 +57,134 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <utility>
 
 namespace {
 
-class ScreenRegionOverlay final : public QWidget {
+#ifdef Q_OS_WIN
+QPoint toPhysicalScreenPoint(const QPoint& logical) {
+    if (QScreen* screen = QGuiApplication::screenAt(logical)) {
+        const QRect g = screen->geometry();
+        const qreal dpr = screen->devicePixelRatio();
+        return QPoint(qRound(g.x() * dpr + (logical.x() - g.x()) * dpr),
+                      qRound(g.y() * dpr + (logical.y() - g.y()) * dpr));
+    }
+    return logical;
+}
+
+bool sendMouseInput(const QPoint& logical, DWORD flags) {
+    const QPoint physical = toPhysicalScreenPoint(logical);
+    const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    const int height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = LONG((qint64(physical.x() - left) * 65535) / std::max(1, width - 1));
+    input.mi.dy = LONG((qint64(physical.y() - top) * 65535) / std::max(1, height - 1));
+    input.mi.dwFlags = flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    return SendInput(1, &input, sizeof(INPUT)) == 1;
+}
+
+bool clickScreenPoint(const QPoint& point) {
+    if (!sendMouseInput(point, MOUSEEVENTF_MOVE)) return false;
+    INPUT events[2]{};
+    events[0].type = INPUT_MOUSE;
+    events[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    events[1].type = INPUT_MOUSE;
+    events[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    return SendInput(2, events, sizeof(INPUT)) == 2;
+}
+
+bool typeHexAt(const QPoint& point, const QString& hex) {
+    if (hex.size() != 6 || !clickScreenPoint(point)) return false;
+    INPUT events[18]{};
+    int n = 0;
+    auto key = [&events, &n](WORD vk, DWORD flags) {
+        events[n].type = INPUT_KEYBOARD;
+        events[n].ki.wVk = vk;
+        events[n].ki.dwFlags = flags;
+        ++n;
+    };
+    key(VK_CONTROL, 0);
+    key('A', 0);
+    key('A', KEYEVENTF_KEYUP);
+    key(VK_CONTROL, KEYEVENTF_KEYUP);
+    for (QChar ch : hex) {
+        events[n].type = INPUT_KEYBOARD;
+        events[n].ki.wScan = ch.unicode();
+        events[n].ki.dwFlags = KEYEVENTF_UNICODE;
+        ++n;
+        events[n].type = INPUT_KEYBOARD;
+        events[n].ki.wScan = ch.unicode();
+        events[n].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        ++n;
+    }
+    key(VK_RETURN, 0);
+    key(VK_RETURN, KEYEVENTF_KEYUP);
+    return SendInput(UINT(n), events, sizeof(INPUT)) == UINT(n);
+}
+
+bool drawMouseStroke(const QPoint& center, float length, float angleDegrees) {
+    const double angle = angleDegrees * 3.14159265358979323846 / 180.0;
+    const double dx = std::cos(angle) * length * 0.5;
+    const double dy = std::sin(angle) * length * 0.5;
+    const QPoint start(qRound(center.x() - dx), qRound(center.y() - dy));
+    const QPoint end(qRound(center.x() + dx), qRound(center.y() + dy));
+    const QPoint middle((start.x() + end.x()) / 2, (start.y() + end.y()) / 2);
+    if (!sendMouseInput(start, MOUSEEVENTF_MOVE)) return false;
+    INPUT events[4]{};
+    events[0].type = INPUT_MOUSE;
+    events[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    const QPoint path[] = {middle, end};
+    for (int i = 0; i < 2; ++i) {
+        const QPoint physical = toPhysicalScreenPoint(path[i]);
+        const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        const int height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        events[i + 1].type = INPUT_MOUSE;
+        events[i + 1].mi.dx = LONG((qint64(physical.x() - left) * 65535) / std::max(1, width - 1));
+        events[i + 1].mi.dy = LONG((qint64(physical.y() - top) * 65535) / std::max(1, height - 1));
+        events[i + 1].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    }
+    events[3].type = INPUT_MOUSE;
+    events[3].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    return SendInput(4, events, sizeof(INPUT)) == 4;
+}
+
+void releaseLeftButton() {
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &input, sizeof(INPUT));
+}
+
+bool isRustForegroundWindow() {
+    const HWND window = GetForegroundWindow();
+    if (!window) return false;
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) return false;
+    wchar_t path[32768]{};
+    DWORD length = 32768;
+    const BOOL ok = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    if (!ok) return false;
+    const QString executable = QFileInfo(QString::fromWCharArray(path, int(length))).fileName();
+    return executable.compare(QStringLiteral("RustClient.exe"), Qt::CaseInsensitive) == 0 ||
+           executable.compare(QStringLiteral("Rust.exe"), Qt::CaseInsensitive) == 0;
+}
+#endif
+
+class RustCalibrationOverlay final : public QWidget {
 public:
-    ScreenRegionOverlay(const QRect& desktop, std::function<void(const QRect&)> selected,
-                        QWidget* owner)
+    RustCalibrationOverlay(const QRect& desktop,
+                           std::function<void(const QRect&, const QPoint&)> selected,
+                           QWidget* owner)
         : QWidget(owner, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool),
           selected_(std::move(selected)) {
         setGeometry(desktop);
@@ -63,7 +192,7 @@ public:
         setMouseTracking(true);
         setFocusPolicy(Qt::StrongFocus);
         setCursor(Qt::CrossCursor);
-        setWindowTitle(QStringLiteral("Выбор области экрана"));
+        setWindowTitle(QStringLiteral("Калибровка Rust"));
         show();
         raise();
         activateWindow();
@@ -75,44 +204,59 @@ protected:
         QPainter p(this);
         p.fillRect(rect(), QColor(0, 0, 0, 96));
         p.setPen(Qt::white);
-        p.setBrush(QColor(25, 28, 36, 220));
-        const QRect banner(24, 24, std::min(560, width() - 48), 46);
+        p.setBrush(QColor(25, 28, 36, 230));
+        const QRect banner(24, 24, std::max(1, std::min(700, width() - 48)), 58);
         p.drawRoundedRect(banner, 8, 8);
+        QString instruction;
+        if (step_ == 0) instruction = QStringLiteral("Клик 1/3: верхний левый угол холста Rust");
+        else if (step_ == 1) instruction = QStringLiteral("Клик 2/3: нижний правый угол холста Rust");
+        else instruction = QStringLiteral("Клик 3/3: по центру HEX-поля ввода цвета (без #)");
         p.drawText(banner.adjusted(12, 0, -8, 0), Qt::AlignVCenter | Qt::AlignLeft,
-                   QStringLiteral("Перетащите мышью прямоугольник области Rust · Esc — отмена"));
-        if (selecting_) {
-            const QRect r = QRect(mapFromGlobal(start_), mapFromGlobal(current_)).normalized();
+                   instruction + QStringLiteral("   ·   Esc — отмена"));
+
+        if (step_ >= 2) {
+            const QRect area(mapFromGlobal(topLeft_), mapFromGlobal(bottomRight_));
             p.setPen(QPen(QColor(255, 210, 80), 2, Qt::DashLine));
-            p.setBrush(QColor(255, 210, 80, 36));
-            p.drawRect(r);
+            p.setBrush(QColor(255, 210, 80, 30));
+            p.drawRect(area);
             p.setPen(Qt::white);
-            p.drawText(QPointF(r.topLeft() + QPoint(4, -6)),
-                       QStringLiteral("%1 × %2").arg(r.width()).arg(r.height()));
+            p.drawText(area.topLeft() + QPoint(4, -6), QStringLiteral("Холст Rust"));
+        }
+        for (int i = 0; i < step_; ++i) {
+            const QPoint point = mapFromGlobal(i == 0 ? topLeft_ : bottomRight_);
+            p.setPen(QPen(QColor(255, 210, 80), 2));
+            p.drawLine(point + QPoint(-8, 0), point + QPoint(8, 0));
+            p.drawLine(point + QPoint(0, -8), point + QPoint(0, 8));
+        }
+        if (step_ == 3) {
+            const QPoint point = mapFromGlobal(hexPoint_);
+            p.setPen(QPen(QColor(100, 220, 255), 2));
+            p.drawEllipse(point, 8, 8);
+            p.drawText(point + QPoint(12, -8), QStringLiteral("HEX"));
         }
     }
 
+    void mouseMoveEvent(QMouseEvent*) override {}
+
     void mousePressEvent(QMouseEvent* e) override {
         if (e->button() != Qt::LeftButton) return;
-        start_ = mapToGlobal(e->pos());
-        current_ = start_;
-        selecting_ = true;
+        const QPoint global = mapToGlobal(e->pos());
+        if (step_ == 0) {
+            topLeft_ = global;
+            step_ = 1;
+        } else if (step_ == 1) {
+            if (global.x() <= topLeft_.x() || global.y() <= topLeft_.y()) return;
+            bottomRight_ = global;
+            step_ = 2;
+        } else {
+            hexPoint_ = global;
+            step_ = 3;
+            if (selected_) selected_(QRect(topLeft_, bottomRight_), hexPoint_);
+            close();
+            deleteLater();
+            return;
+        }
         update();
-    }
-
-    void mouseMoveEvent(QMouseEvent* e) override {
-        if (!selecting_) return;
-        current_ = mapToGlobal(e->pos());
-        update();
-    }
-
-    void mouseReleaseEvent(QMouseEvent* e) override {
-        if (!selecting_ || e->button() != Qt::LeftButton) return;
-        current_ = mapToGlobal(e->pos());
-        const QRect chosen = QRect(start_, current_).normalized();
-        selecting_ = false;
-        if (chosen.width() >= 2 && chosen.height() >= 2 && selected_) selected_(chosen);
-        close();
-        deleteLater();
     }
 
     void keyPressEvent(QKeyEvent* e) override {
@@ -125,10 +269,11 @@ protected:
     }
 
 private:
-    std::function<void(const QRect&)> selected_;
-    QPoint start_;
-    QPoint current_;
-    bool selecting_ = false;
+    std::function<void(const QRect&, const QPoint&)> selected_;
+    QPoint topLeft_;
+    QPoint bottomRight_;
+    QPoint hexPoint_;
+    int step_ = 0;
 };
 
 QWidget* sliderRow(QSlider* s, QLabel* l) {
@@ -195,6 +340,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     thinker_ = new Thinker(this);
     connect(thinker_, &Thinker::progress, this, &MainWindow::onThinkerProgress);
     connect(thinker_, &QThread::finished, this, &MainWindow::onThinkerFinished);
+    rustTimer_ = new QTimer(this);
+    rustTimer_->setInterval(20);
+    connect(rustTimer_, &QTimer::timeout, this, &MainWindow::rustDrawingTick);
 
     auto* central = new QWidget(this);
     auto* root = new QHBoxLayout(central);
@@ -225,16 +373,21 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // --- область экрана Rust ---
     auto* rustArea = new QGroupBox(QStringLiteral("Rust — область рисования"));
     auto* rustLayout = new QVBoxLayout(rustArea);
-    auto* selectAreaBtn = new QPushButton(QStringLiteral("Выбрать область на экране…"));
-    screenRegionLbl_ = new QLabel(QStringLiteral("Область не выбрана"));
+    auto* selectAreaBtn = new QPushButton(QStringLiteral("Указать холст и HEX-поле…"));
+    screenRegionLbl_ = new QLabel(QStringLiteral("Калибровка не выполнена"));
     screenRegionLbl_->setObjectName(QStringLiteral("hint"));
     screenRegionLbl_->setWordWrap(true);
-    exportRustPlanBtn_ = new QPushButton(QStringLiteral("Экспорт плана для Rust (JSON)"));
+    exportRustPlanBtn_ = new QPushButton(QStringLiteral("Экспорт плана Rust (JSON)"));
     exportRustPlanBtn_->setEnabled(false);
-    connect(selectAreaBtn, &QPushButton::clicked, this, &MainWindow::selectScreenRegion);
+    rustRunBtn_ = new QPushButton(QStringLiteral("Рисовать в Rust"));
+    rustRunBtn_->setToolTip(QStringLiteral("Скорость Rust: значение ползунка / 100, максимум 40 мазков/с. F10 — стоп."));
+    rustRunBtn_->setEnabled(false);
+    connect(selectAreaBtn, &QPushButton::clicked, this, &MainWindow::calibrateRust);
     connect(exportRustPlanBtn_, &QPushButton::clicked, this, &MainWindow::exportRustPlan);
+    connect(rustRunBtn_, &QPushButton::clicked, this, &MainWindow::startRustDrawing);
     rustLayout->addWidget(selectAreaBtn);
     rustLayout->addWidget(screenRegionLbl_);
+    rustLayout->addWidget(rustRunBtn_);
     rustLayout->addWidget(exportRustPlanBtn_);
     pv->addWidget(rustArea);
 
@@ -441,7 +594,8 @@ void MainWindow::loadImage(const QString& path) {
         return;
     }
 
-    if (thinking_ || (thinker_ && thinker_->isRunning()) ||
+    if (rustDrawingActive_ || rustWaitingForFocus_ || thinking_ ||
+        (thinker_ && thinker_->isRunning()) ||
         (canvas_ && (canvas_->isPainting() || canvas_->isPaused()))) {
         stopRender();
     }
@@ -494,6 +648,7 @@ void MainWindow::applySettings(const Settings& s) {
 }
 
 void MainWindow::startRender() {
+    if (rustDrawingActive_ || rustWaitingForFocus_) return;
     if (source_.isNull()) {
         QMessageBox::information(this, QStringLiteral("Painter"),
                                  QStringLiteral("Сначала загрузите картинку "
@@ -529,6 +684,7 @@ void MainWindow::togglePause() {
 }
 
 void MainWindow::stopRender() {
+    if (rustDrawingActive_ || rustWaitingForFocus_) stopRustDrawing(false);
     if (thinking_) {
         ignoreNextThinkerFinished_ = true;
         if (thinker_ && thinker_->isRunning()) {
@@ -581,7 +737,8 @@ void MainWindow::randomizeSeed() {
     seedSpin_->setValue(int(QRandomGenerator::global()->bounded(1000000)));
 }
 
-void MainWindow::selectScreenRegion() {
+void MainWindow::calibrateRust() {
+    if (rustDrawingActive_ || rustWaitingForFocus_) return;
     QRect desktop;
     for (QScreen* screen : QGuiApplication::screens()) {
         desktop = desktop.isNull() ? screen->geometry() : desktop.united(screen->geometry());
@@ -592,19 +749,181 @@ void MainWindow::selectScreenRegion() {
         return;
     }
 
-    new ScreenRegionOverlay(desktop, [this](const QRect& area) {
+    new RustCalibrationOverlay(desktop, [this](const QRect& area, const QPoint& hexPoint) {
         screenRegionX_ = area.x();
         screenRegionY_ = area.y();
         screenRegionW_ = area.width();
         screenRegionH_ = area.height();
+        hexFieldX_ = hexPoint.x();
+        hexFieldY_ = hexPoint.y();
+        rustCalibrated_ = true;
         screenRegionLbl_->setText(
-            QStringLiteral("Экранные координаты: X:%1  Y:%2  ·  %3 × %4 лог. px")
+            QStringLiteral("Холст: (%1,%2) → (%3,%4), %5×%6 · HEX: (%7,%8)")
                 .arg(screenRegionX_).arg(screenRegionY_)
-                .arg(screenRegionW_).arg(screenRegionH_));
-        exportRustPlanBtn_->setEnabled(canvas_ && canvas_->hasPlan());
-        statusBar()->showMessage(QStringLiteral("Область Rust выбрана (%1×%2)")
-                                     .arg(screenRegionW_).arg(screenRegionH_), 4000);
+                .arg(screenRegionX_ + screenRegionW_ - 1)
+                .arg(screenRegionY_ + screenRegionH_ - 1)
+                .arg(screenRegionW_).arg(screenRegionH_)
+                .arg(hexFieldX_).arg(hexFieldY_));
+        const bool calibrated = screenRegionW_ > 0 && screenRegionH_ > 0;
+        const bool busy = thinking_ || (thinker_ && thinker_->isRunning()) ||
+                          (canvas_ && (canvas_->isPainting() || canvas_->isPaused()));
+        exportRustPlanBtn_->setEnabled(calibrated && canvas_ && canvas_->hasPlan());
+        rustRunBtn_->setEnabled(calibrated && canvas_ && canvas_->hasPlan() && !busy);
+        statusBar()->showMessage(QStringLiteral("Калибровка холста и HEX-поля завершена"), 4000);
     }, this);
+}
+
+void MainWindow::startRustDrawing() {
+    if (!canvas_ || !canvas_->hasPlan() || !rustCalibrated_ || thinking_ ||
+        (thinker_ && thinker_->isRunning()) || canvas_->isPainting() || canvas_->isPaused()) return;
+#ifndef Q_OS_WIN
+    QMessageBox::warning(this, QStringLiteral("Painter"),
+                         QStringLiteral("Автоматический ввод в Rust поддерживается только в Windows."));
+#else
+    const auto answer = QMessageBox::warning(
+        this, QStringLiteral("Автоматический ввод в Rust"),
+        QStringLiteral("Painter будет управлять мышью и HEX-полем в Rust. "
+                       "Убедись, что калибровка точная. Через 5 секунд переключись в игру. "
+                       "Удерживай F10 для аварийной остановки. Автоматизация может "
+                       "противоречить правилам игры/античита. Продолжить?"),
+        QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel);
+    if (answer != QMessageBox::Ok) return;
+
+    rustOwnerWindow_ = reinterpret_cast<quintptr>(winId());
+    rustStrokeOrder_.clear();
+    rustStrokeOrder_.reserve(canvas_->total());
+    const PaintPlan& plan = canvas_->plan();
+    // Сгруппировать по цвету внутри каждого прохода: HEX-поле игры меняется
+    // только до 2 × число цветов раз, а не перед каждым соседним мазком.
+    for (int pass = 0; pass <= 1; ++pass) {
+        for (int paletteIndex = 0; paletteIndex < plan.palette.size(); ++paletteIndex) {
+            for (int i = 0; i < plan.strokes.size(); ++i) {
+                const Stroke& stroke = plan.strokes[i];
+                if (stroke.pass == pass && stroke.paletteIndex == paletteIndex)
+                    rustStrokeOrder_.append(i);
+            }
+        }
+        for (int i = 0; i < plan.strokes.size(); ++i) {
+            const Stroke& stroke = plan.strokes[i];
+            if (stroke.pass == pass && stroke.paletteIndex < 0) rustStrokeOrder_.append(i);
+        }
+    }
+    rustStrokeIndex_ = 0;
+    rustCurrentPalette_ = -1;
+    rustWaitMs_ = 5000;
+    rustWaitingForFocus_ = true;
+    rustDrawingActive_ = true;
+    rustClock_.start();
+    rustTimer_->start();
+    rustRunBtn_->setEnabled(false);
+    startBtn_->setEnabled(false);
+    pauseBtn_->setEnabled(false);
+    stopBtn_->setEnabled(true);
+    progress_->setRange(0, canvas_->total());
+    progress_->setFormat(QStringLiteral("%v / %m Rust мазков"));
+    progress_->setValue(0);
+    phaseLbl_->setText(QStringLiteral("Переключись в Rust за 5 секунд · F10 — стоп"));
+    statusBar()->showMessage(QStringLiteral("Ожидаю окно Rust; F10 — аварийная остановка"), 6000);
+#endif
+}
+
+void MainWindow::rustDrawingTick() {
+#ifdef Q_OS_WIN
+    if (!rustDrawingActive_ || !canvas_ || !canvas_->hasPlan()) {
+        stopRustDrawing(false);
+        return;
+    }
+    if (GetAsyncKeyState(VK_F10) & 0x8000) {
+        stopRustDrawing(false);
+        statusBar()->showMessage(QStringLiteral("Рисование в Rust остановлено клавишей F10"), 5000);
+        return;
+    }
+    if (rustWaitingForFocus_) {
+        if (rustClock_.elapsed() < rustWaitMs_) return;
+        const HWND owner = reinterpret_cast<HWND>(rustOwnerWindow_);
+        const HWND foreground = GetForegroundWindow();
+        if (foreground == owner || !isRustForegroundWindow()) {
+            stopRustDrawing(false);
+            QMessageBox::warning(this, QStringLiteral("Painter"),
+                                 QStringLiteral("Окно Rust не обнаружено на переднем плане. "
+                                                "Проверь имя процесса и повтори запуск."));
+            return;
+        }
+        rustTargetWindow_ = reinterpret_cast<quintptr>(foreground);
+        rustWaitingForFocus_ = false;
+        rustWaitMs_ = 0;
+        rustClock_.restart();
+    } else if (reinterpret_cast<quintptr>(GetForegroundWindow()) != rustTargetWindow_) {
+        stopRustDrawing(false);
+        return;
+    }
+
+    if (rustWaitMs_ > 0) {
+        if (rustClock_.elapsed() < rustWaitMs_) return;
+        rustWaitMs_ = 0;
+    }
+
+    const PaintPlan& plan = canvas_->plan();
+    if (rustStrokeIndex_ >= rustStrokeOrder_.size()) {
+        stopRustDrawing(true);
+        return;
+    }
+    const Stroke& stroke = plan.strokes[rustStrokeOrder_[rustStrokeIndex_]];
+    const int paletteIndex = int(stroke.paletteIndex);
+    if (paletteIndex >= 0 && paletteIndex < plan.palette.size() &&
+        paletteIndex != rustCurrentPalette_) {
+        const QString hex = colorToHex(plan.palette[paletteIndex]);
+        if (!typeHexAt(QPoint(hexFieldX_, hexFieldY_), hex)) {
+            stopRustDrawing(false);
+            statusBar()->showMessage(QStringLiteral("Не удалось ввести HEX в Rust"), 6000);
+            return;
+        }
+        rustCurrentPalette_ = paletteIndex;
+        rustWaitMs_ = 80; // дать UI игры несколько кадров применить HEX-цвет
+        rustClock_.restart();
+        return;
+    }
+
+    const double scale = std::min(double(screenRegionW_) / plan.base.width(),
+                                  double(screenRegionH_) / plan.base.height());
+    const double drawW = plan.base.width() * scale;
+    const double drawH = plan.base.height() * scale;
+    const double offsetX = (screenRegionW_ - drawW) / 2.0;
+    const double offsetY = (screenRegionH_ - drawH) / 2.0;
+    const QPoint center(qRound(screenRegionX_ + offsetX + stroke.x * scale),
+                        qRound(screenRegionY_ + offsetY + stroke.y * scale));
+    if (!drawMouseStroke(center, float(stroke.w * scale), stroke.angle)) {
+        stopRustDrawing(false);
+        statusBar()->showMessage(QStringLiteral("Не удалось отправить мазок в Rust"), 6000);
+        return;
+    }
+
+    ++rustStrokeIndex_;
+    progress_->setValue(rustStrokeIndex_);
+    const int strokesPerSecond = std::clamp(speedSlider_->value() / 100, 1, 40);
+    rustWaitMs_ = std::max(1, 1000 / strokesPerSecond);
+    rustClock_.restart();
+#else
+    stopRustDrawing(false);
+#endif
+}
+
+void MainWindow::stopRustDrawing(bool completed) {
+    if (!rustDrawingActive_ && !rustWaitingForFocus_) return;
+#ifdef Q_OS_WIN
+    releaseLeftButton();
+#endif
+    rustTimer_->stop();
+    rustDrawingActive_ = false;
+    rustWaitingForFocus_ = false;
+    rustWaitMs_ = 0;
+    setUiState(false, false);
+    if (completed) {
+        phaseLbl_->setText(QStringLiteral("Rust: готово"));
+        statusBar()->showMessage(QStringLiteral("Рисование в Rust завершено"), 0);
+    } else {
+        phaseLbl_->setText(QStringLiteral("Rust: остановлено"));
+    }
 }
 
 void MainWindow::exportRustPlan() {
@@ -636,6 +955,11 @@ void MainWindow::exportRustPlan() {
     target[QStringLiteral("width")] = screenRegionW_;
     target[QStringLiteral("height")] = screenRegionH_;
     root[QStringLiteral("target")] = target;
+    QJsonObject hexInput;
+    hexInput[QStringLiteral("x")] = hexFieldX_;
+    hexInput[QStringLiteral("y")] = hexFieldY_;
+    hexInput[QStringLiteral("format")] = QStringLiteral("RRGGBB without #");
+    root[QStringLiteral("hexInput")] = hexInput;
     root[QStringLiteral("imageWidth")] = plan.base.width();
     root[QStringLiteral("imageHeight")] = plan.base.height();
     root[QStringLiteral("strokeCount")] = plan.strokes.size();
@@ -742,9 +1066,9 @@ bool MainWindow::seedDefaultPresets() {
     c.width = 1080; c.height = 1920; c.quality = 2; c.coverage = 130;
     c.strokeSize = 85; c.seed = 99;
     Settings rust;
-    rust.width = 1920; rust.height = 1080; rust.paletteSize = 16;
-    rust.quality = 2; rust.coverage = 115; rust.strokeSize = 75;
-    rust.speed = 1400; rust.seed = 2025;
+    rust.width = 1920; rust.height = 1080; rust.paletteSize = 14;
+    rust.quality = 0; rust.coverage = 80; rust.strokeSize = 120;
+    rust.speed = 4000; rust.seed = 2025;
 
     const QVector<QPair<QString, Settings>> defs = {
         {QStringLiteral("Классика 16:9"), a},
@@ -897,7 +1221,11 @@ void MainWindow::setUiState(bool thinking, bool painting) {
     pauseBtn_->setText(QStringLiteral("⏸ Пауза"));
     stopBtn_->setEnabled(thinking || painting);
     exportBtn_->setEnabled(canvas_->hasPlan());
+    const bool rustReady = canvas_->hasPlan() && rustCalibrated_ &&
+                           screenRegionW_ > 0 && screenRegionH_ > 0 && !thinking && !painting &&
+                           !rustDrawingActive_ && !rustWaitingForFocus_;
     exportRustPlanBtn_->setEnabled(canvas_->hasPlan() && screenRegionW_ > 0 && screenRegionH_ > 0);
+    rustRunBtn_->setEnabled(rustReady);
     presetCombo_->setEnabled(!thinking && !painting);
 }
 
@@ -982,6 +1310,7 @@ void MainWindow::dropEvent(QDropEvent* e) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* e) {
+    if (rustDrawingActive_ || rustWaitingForFocus_) stopRustDrawing(false);
     if (thinker_ && thinker_->isRunning()) {
         thinker_->requestInterruption();
         thinker_->wait();
