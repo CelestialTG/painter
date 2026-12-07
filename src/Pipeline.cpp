@@ -3,6 +3,7 @@
 #include <QPainter>
 #include <QPointF>
 #include <QRectF>
+#include <QElapsedTimer>
 #include <QtMath>
 
 #include <algorithm>
@@ -327,12 +328,19 @@ void Thinker::run() {
     if (pts.isEmpty() || isInterruptionRequested()) return;
     emit progress(12, QStringLiteral("Сэмплов: %1").arg(pts.size()));
 
+    // Целевое время «думания»: k-means крутится (минимум restarts запусков),
+    // пока не набрано targetMs. Так обдумывание всегда занимает секунды,
+    // независимо от скорости машины и ранней сходимости.
+    const qint64 targetMs = (s.quality == 0) ? 500 : (s.quality == 1) ? 2400 : 4500;
+    QElapsedTimer thinkClock;
+    thinkClock.start();
+
     double bestCost = 1e30;
     QVector<Lab> bestCent;
     {
         const int k = std::max(2, std::min(s.paletteSize, int(pts.size())));
         QVector<int> assign(pts.size(), -1);
-        for (int r = 0; r < restarts; ++r) {
+        for (int r = 0; r < restarts || (thinkClock.elapsed() < targetMs && r < 5000); ++r) {
             QVector<Lab> cent = initCentroids(pts, k, rng, *this);
             if (cent.size() != k || isInterruptionRequested()) return;
             std::fill(assign.begin(), assign.end(), -1);
@@ -374,12 +382,14 @@ void Thinker::run() {
                     bestCent = cent;
                 }
                 if ((it % 4) == 3 || it == maxIter - 1 || !changed) {
-                    const double done = double(r * maxIter + it + 1) / double(restarts * maxIter);
-                    emit progress(12 + int(46 * done), QStringLiteral("Поиск палитры..."));
+                    const double frac =
+                        std::min(1.0, double(thinkClock.elapsed()) / double(targetMs));
+                    emit progress(12 + int(46 * frac), QStringLiteral("Поиск палитры..."));
                 }
                 if (!changed) break;
             }
-            emit progress(12 + int(46.0 * (r + 1) / restarts), QStringLiteral("Поиск палитры..."));
+            emit progress(12 + int(46 * std::min(1.0, double(thinkClock.elapsed()) / double(targetMs))),
+                         QStringLiteral("Поиск палитры..."));
         }
     }
     if (bestCent.isEmpty() || isInterruptionRequested()) return;
