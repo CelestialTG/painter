@@ -18,3 +18,6 @@ qt_add_executable(Painter WIN32
 )
 
 target_link_libraries(Painter PRIVATE Qt6::Widgets)
+if(WIN32)
+    target_link_libraries(Painter PRIVATE user32)
+endif()
